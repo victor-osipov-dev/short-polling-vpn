@@ -81,9 +81,9 @@ data class LogEntry(val id: Long, val text: String)
 
 private fun appVersion(context: Context): String = try {
     @Suppress("DEPRECATION")
-    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.1"
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.1.0"
 } catch (_: Exception) {
-    "1.0.1"
+    "1.1.0"
 }
 
 private fun isNewerVersion(latest: String, current: String): Boolean {
