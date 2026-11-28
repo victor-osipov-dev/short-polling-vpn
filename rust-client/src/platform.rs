@@ -157,4 +157,32 @@ pub fn clipboard_text() -> Option<String> {
     }
 }
 
+/// Opens a URL in the user's default browser.
+///
+/// `egui::Context::open_url` is only handled by the web backend in eframe, so
+/// native builds need an explicit shell call. `ShellExecuteW` also works from
+/// an elevated process, where launching the browser through `cmd /C start`
+/// can be blocked.
+pub fn open_url(url: &str) -> Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+    let target: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        anyhow::bail!("cannot open {url} (ShellExecuteW returned {result:?})");
+    }
+    Ok(())
+}
+
 pub use crate::tun::{is_elevated, relaunch_elevated};

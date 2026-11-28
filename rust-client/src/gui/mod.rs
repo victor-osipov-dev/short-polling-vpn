@@ -2048,9 +2048,15 @@ impl eframe::App for App {
                         );
                         ui.horizontal(|ui| {
                             if ui.button(self.tr("Скачать", "Download")).clicked() {
-                                ctx.open_url(egui::OpenUrl::new_tab(
-                                    "https://github.com/victor-osipov-dev/short-polling-vpn/releases/latest",
-                                ));
+                                let url = "https://github.com/victor-osipov-dev/short-polling-vpn/releases/latest";
+                                if let Err(err) = platform::open_url(url) {
+                                    tracing::warn!("cannot open release page: {err:#}");
+                                    ctx.copy_text(url.to_owned());
+                                    self.toast(self.tr(
+                                        "Ссылка скопирована в буфер обмена",
+                                        "Download link copied to clipboard",
+                                    ));
+                                }
                             }
                             if ui.button("OK").clicked() {
                                 dismissed = true;
