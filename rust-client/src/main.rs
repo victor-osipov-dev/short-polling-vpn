@@ -241,7 +241,16 @@ async fn run(cli: Cli, dir: PathBuf) -> Result<()> {
 
     #[cfg(all(feature = "gui", windows))]
     if gui_mode {
-        return spvpn::gui::run(dir, cli.minimized);
+        // Keep exactly one GUI process (and therefore one tray icon) per
+        // session. A second launch just raises the existing window.
+        let Some(guard) = spvpn::single_instance::acquire() else {
+            spvpn::single_instance::raise_existing_window();
+            tracing::info!("another GUI instance is already running; exiting");
+            return Ok(());
+        };
+        let result = spvpn::gui::run(dir, cli.minimized);
+        drop(guard);
+        return result;
     }
 
     match cli.cmd {

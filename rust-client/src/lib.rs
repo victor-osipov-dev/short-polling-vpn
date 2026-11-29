@@ -19,6 +19,8 @@ pub mod gui;
 #[cfg(all(feature = "gui", windows))]
 pub mod platform;
 #[cfg(all(feature = "gui", windows))]
+pub mod single_instance;
+#[cfg(all(feature = "gui", windows))]
 pub mod tun;
 
 #[cfg(feature = "tui")]
