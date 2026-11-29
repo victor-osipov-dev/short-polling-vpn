@@ -92,13 +92,25 @@
       <a class="btn btn-ghost" href="https://github.com/victor-osipov-dev/short-polling-vpn">Исходники на GitHub</a>
     </div>
     <p class="meta">Windows 1.1.1 · Android 1.1.0 · контрольная сумма EXE и APK: <a href="downloads/SHA256SUMS.txt">SHA-256</a></p>
-    <p class="meta" id="latest-meta">Загрузка версий…</p>
-    <p class="meta" id="latest-desktop-meta"></p>
+    <p class="meta">Актуальная сборка: Windows 1.1.1 · Android 1.1.0 — с прямоугольника выше или из раздела «Релизы».</p>
   </header>
 
   <section>
     <h2>Релизы</h2>
-    <div id="releases"><div class="skeleton"></div><div class="skeleton" style="margin-top:12px"></div></div>
+    <div id="releases">
+      <div class="release">
+        <div>
+          <p class="r-title">Интернет 1.1.1 (Windows) · 1.1.0 (Android)
+            <span class="badge desktop">Windows latest</span><span class="badge">Android latest</span></p>
+          <p class="r-date">29 ноября 2026 г. · рекомендуемая сборка: исправлен выбор шлюза в TUN-режиме и один значок в трее</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <a class="apk desktop" href="downloads/Short-Polling-VPN-1.1.1.exe" download>⬇ EXE <small>12.2 МБ</small></a>
+          <a class="apk" href="downloads/short-polling-vpn-1.1.0.apk" download>⬇ APK <small>34.7 МБ</small></a>
+        </div>
+      </div>
+      <div class="card">Предыдущие версии публикуются на <a href="https://github.com/victor-osipov-dev/short-polling-vpn/releases">странице релизов GitHub</a>. Файлы на этой странице — актуальные сборки с проверенными контрольными суммами.</div>
+    </div>
   </section>
 
   <section>
@@ -136,119 +148,9 @@
 </div>
 
 <script>
-const REPO = 'victor-osipov-dev/short-polling-vpn';
-const RELEASES_URL = `https://github.com/${REPO}/releases`;
+// Release cards are rendered from the checked-in assets. The GitHub Releases
+// API is not used here: edited/old releases can show stale versions and sizes.
 document.getElementById('year').textContent = new Date().getFullYear();
-
-function fmtSize(bytes){
-  if(!bytes) return '';
-  const mb = bytes / 1048576;
-  return mb >= 1 ? mb.toFixed(1) + ' МБ' : Math.round(bytes / 1024) + ' КБ';
-}
-function fmtDate(iso){
-  return new Date(iso).toLocaleDateString('ru-RU', {day:'numeric', month:'long', year:'numeric'});
-}
-function esc(s){
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-function asset(release, ext){
-  return (release.assets || []).find(a => a.name.toLowerCase().endsWith(ext));
-}
-function versionParts(release){
-  return String(release.tag_name || '')
-    .replace(/^v/i, '')
-    .split(/[.\-]/)
-    .map(part => parseInt(part, 10) || 0);
-}
-function compareReleases(a, b){
-  const av = versionParts(a), bv = versionParts(b);
-  for(let i = 0; i < Math.max(av.length, bv.length); i++){
-    const x = av[i] || 0, y = bv[i] || 0;
-    if(x !== y) return y - x;
-  }
-  const ad = new Date(a.published_at || a.created_at).getTime();
-  const bd = new Date(b.published_at || b.created_at).getTime();
-  return bd - ad;
-}
-function latestWith(ext, stableOnly = true){
-  const list = (stableOnly ? releases.filter(r => !r.draft && !r.prerelease) : releases)
-    .filter(r => asset(r, ext));
-  return list.sort(compareReleases)[0] || null;
-}
-function setMeta(id, label, release, ext){
-  const el = document.getElementById(id);
-  if(!release){
-    el.textContent = `${label}: релизов пока нет`;
-    return;
-  }
-  const a = asset(release, ext);
-  el.innerHTML = `${label}: <code>${esc(release.tag_name)}</code> · ${fmtDate(release.published_at)} · ${ext === '.apk' ? 'APK' : 'EXE'} ${fmtSize(a.size)}`;
-}
-function setButton(id, release, ext, label){
-  const btn = document.getElementById(id);
-  const a = release && asset(release, ext);
-  if(a){
-    btn.href = a.browser_download_url;
-    btn.textContent = label;
-    btn.style.opacity = '1';
-  } else {
-    btn.href = RELEASES_URL;
-    btn.textContent = `${label} — пока нет`;
-    btn.style.opacity = '.55';
-  }
-}
-
-let releases = [];
-
-async function load(){
-  const box = document.getElementById('releases');
-  try{
-    const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=30`, {
-      headers:{Accept:'application/vnd.github+json'}
-    });
-    if(!res.ok) throw new Error('HTTP ' + res.status);
-    releases = await res.json();
-    if(!releases.length){
-      box.innerHTML = `<div class="card">Релизов пока нет. <a href="${RELEASES_URL}">Открыть страницу релизов</a>.</div>`;
-      return;
-    }
-
-    // GitHub API order (and the "latest" flag) can be misleading after
-    // editing releases. Pick the newest semantic version per platform.
-    const apkRelease = latestWith('.apk');
-    const exeRelease = latestWith('.exe');
-
-    setMeta('latest-meta', 'Android', apkRelease, '.apk');
-    setMeta('latest-desktop-meta', 'Windows', exeRelease, '.exe');
-
-
-    box.innerHTML = [...releases].sort(compareReleases).map(r => {
-      const apk = asset(r, '.apk');
-      const exe = asset(r, '.exe');
-      const badges = [];
-      if(r.prerelease) badges.push('<span class="badge pre">beta</span>');
-      if(r === apkRelease) badges.push('<span class="badge">Android latest</span>');
-      if(r === exeRelease) badges.push('<span class="badge desktop">Windows latest</span>');
-
-      const links = [];
-      if(apk) links.push(`<a class="apk" href="${esc(apk.browser_download_url)}">⬇ APK <small>${fmtSize(apk.size)}</small></a>`);
-      if(exe) links.push(`<a class="apk desktop" href="${esc(exe.browser_download_url)}">⬇ EXE <small>${fmtSize(exe.size)}</small></a>`);
-      if(!links.length) links.push(`<a class="apk" href="${esc(r.html_url)}">Открыть релиз</a>`);
-
-      return `<div class="release">
-        <div>
-          <p class="r-title">${esc((r.name || r.tag_name).replace(/Short Polling VPN/gi, 'Интернет'))}${badges.join('')}</p>
-          <p class="r-date">${esc(r.tag_name)} · ${fmtDate(r.published_at)}</p>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">${links.join('')}</div>
-      </div>`;
-    }).join('');
-  } catch(e){
-    box.innerHTML = `<div class="card">Не удалось загрузить список релизов (${esc(e.message)}).
-      <a href="${RELEASES_URL}">Открыть релизы на GitHub</a>.</div>`;
-  }
-}
-load();
 </script>
 </body>
 </html>
