@@ -449,6 +449,9 @@ impl Tunnel {
         if was_bad || was_quarantined {
             tracing::info!("URL recovered: {base}");
         }
+        // A single failed poll is transient: once a later poll succeeds, the
+        // stale red error in the UI must disappear instead of staying forever.
+        self.stats.last_error.lock().clear();
     }
 
     fn mark_failure(&self, base: &str, reason: &str) -> bool {

@@ -30,7 +30,7 @@ const WINTUN_DLL: &[u8] = include_bytes!("../resources/wintun.dll");
 const ROUTE_NO_WINDOW: u32 = 0x0800_0000;
 /// Upper bound on concurrent TUN connections; protects against a runaway
 /// application opening sockets faster than the tunnel can carry them.
-const MAX_TUN_CONNECTIONS: usize = 512;
+const MAX_TUN_CONNECTIONS: usize = 2048;
 const DNS_TTL_MIN: u32 = 30;
 const DNS_TTL_MAX: u32 = 3600;
 const DNS_DEFAULT_TTL: u32 = 300;
@@ -641,12 +641,20 @@ async fn accept_loop(
             drop(stream);
             continue;
         }
-        let permit = match slots.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                tracing::warn!("TUN: connection limit reached, dropping {remote}");
-                drop(stream);
-                continue;
+        // Entry-server polls carry the tunnel itself. They must never be
+        // dropped by the TUN connection limit, even if applications have
+        // filled every slot. Bypass the semaphore for them entirely.
+        let is_entry = tunnel.server_ips().iter().any(|ip| *ip == remote.ip());
+        let permit = if is_entry {
+            None
+        } else {
+            match slots.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    tracing::warn!("TUN: connection limit reached, dropping {remote}");
+                    drop(stream);
+                    continue;
+                }
             }
         };
         let resolver = resolver.clone();
@@ -676,7 +684,6 @@ async fn accept_loop(
                 .unwrap_or_else(|| remote.ip().to_string());
             // Entry servers must never be tunnelled: their HTTP polls carry the
             // tunnel itself. Pinning can fail, so enforce it here as well.
-            let is_entry = tunnel.server_ips().iter().any(|ip| *ip == remote.ip());
             let decision = if is_entry {
                 Decision::Direct
             } else {
