@@ -402,8 +402,15 @@ impl TunRuntime {
         // DNS resolver *before* the adapter DNS is pointed at our own proxy.
         // A DoH endpoint given by name must be resolved through the physical
         // network, not through the TUN proxy that is about to be configured.
-        let gateway = physical_gateway(config.address);
-        let dns_bind_ip = gateway.and_then(physical_local_ipv4);
+        let physical = detect_physical_route(config.address);
+        let gateway = physical.map(|route| route.gateway);
+        let dns_bind_ip = physical.map(|route| route.local_ip);
+        if let Some(route) = physical {
+            tracing::info!(
+                "physical route: gateway={} interface={} local={} metric={}",
+                route.gateway, route.interface_index, route.local_ip, route.metric
+            );
+        }
         let resolver = DnsResolver::new(&config.dns_upstream, dns_bind_ip)
             .await
             .context("cannot build DNS resolver")?;
@@ -609,6 +616,19 @@ impl TunRuntime {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+        // The Wintun adapter is persistent. A stale DNS server on it keeps
+        // answering name lookups even after the tunnel is gone (10.7.0.53 is
+        // dead once the session stops), so domain entry URLs such as
+        // https://fimdi.ru fail to resolve in later sessions too.
+        let _ = run_netsh(&[
+            "interface",
+            "ipv4",
+            "set",
+            "dns",
+            &format!("name=\"{TUN_NAME}\""),
+            "source=dhcp",
+        ]);
+        let _ = self.adapter.set_dns_servers(&[]);
         // Do not leave a default gateway behind on the (persistent) adapter.
         let _ = self.adapter.set_gateway(None);
         drop(self.session);
@@ -1213,26 +1233,131 @@ fn open_or_create_adapter(
     anyhow::bail!("{message}")
 }
 
-fn physical_gateway(tun_address: Ipv4Addr) -> Option<Ipv4Addr> {
-    wintun::get_active_network_interface_gateways()
-        .ok()?
-        .into_iter()
-        .find_map(|ip| match ip {
-            IpAddr::V4(ip) if !ip.is_unspecified() && ip != tun_address => Some(ip),
-            _ => None,
-        })
+/// The adapter that actually owns the IPv4 default route (and its local IP).
+///
+/// `wintun::get_active_network_interface_gateways()` just returns the first
+/// gateway of any active interface. On machines with WSL/Hyper-V (26.0.0.1),
+/// Docker or another VPN that adapter is often virtual and has no usable
+/// route back to the entry servers once our /1 routes are installed. Polls
+/// then hang and every URL ends up quarantined. Pick the lowest-metric
+/// default route, preferring real Ethernet/Wi-Fi interfaces.
+#[derive(Clone, Copy, Debug)]
+pub struct PhysicalRoute {
+    pub gateway: Ipv4Addr,
+    pub interface_index: u32,
+    pub local_ip: Ipv4Addr,
+    pub metric: u32,
 }
 
-/// Local IPv4 address of the physical interface that reaches `gateway`.
-/// Connecting a UDP socket (without sending) asks the OS to pick the source
-/// address; this must run before the TUN routes are installed.
-fn physical_local_ipv4(gateway: Ipv4Addr) -> Option<Ipv4Addr> {
+fn local_ip_for_gateway(gateway: Ipv4Addr) -> Option<Ipv4Addr> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect((gateway, 53)).ok()?;
     match socket.local_addr().ok()? {
         SocketAddr::V4(addr) => Some(*addr.ip()),
         SocketAddr::V6(_) => None,
     }
+}
+
+pub fn detect_physical_route(tun_address: Ipv4Addr) -> Option<PhysicalRoute> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry, FreeMibTable,
+        MIB_IF_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+        IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::TUNNEL_TYPE_NONE;
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    unsafe {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_INET, &mut table) != 0 {
+            return None;
+        }
+        let entries = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let mut best: Option<(PhysicalRoute, u32)> = None;
+        let mut fallback: Option<(PhysicalRoute, u32)> = None;
+
+        for row in entries {
+            if row.DestinationPrefix.PrefixLength != 0
+                || row.DestinationPrefix.Prefix.si_family != AF_INET
+            {
+                continue;
+            }
+            // DestinationPrefix.Prefix.Ipv4 is 0.0.0.0 for the default route.
+            let prefix = u32::from_be(row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr);
+            if prefix != 0 {
+                continue;
+            }
+            if row.NextHop.si_family != AF_INET {
+                continue;
+            }
+            let gateway = Ipv4Addr::from(u32::from_be(
+                row.NextHop.Ipv4.sin_addr.S_un.S_addr,
+            ));
+            if gateway.is_unspecified() || gateway.is_broadcast() || gateway == tun_address {
+                continue;
+            }
+
+            let mut if_row: MIB_IF_ROW2 = std::mem::zeroed();
+            if_row.InterfaceIndex = row.InterfaceIndex;
+            if GetIfEntry2(&mut if_row) != 0 {
+                continue;
+            }
+            let alias_len = if_row
+                .Alias
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(if_row.Alias.len());
+            let alias = String::from_utf16_lossy(&if_row.Alias[..alias_len]);
+            if alias.eq_ignore_ascii_case(TUN_NAME) {
+                continue;
+            }
+
+            let mut ip_if: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+            ip_if.Family = AF_INET;
+            ip_if.InterfaceIndex = row.InterfaceIndex;
+            let interface_metric = if GetIpInterfaceEntry(&mut ip_if) == 0 {
+                ip_if.Metric
+            } else {
+                0
+            };
+            let metric = row.Metric.saturating_add(interface_metric);
+            let Some(local_ip) = local_ip_for_gateway(gateway) else {
+                continue;
+            };
+
+            let route = PhysicalRoute {
+                gateway,
+                interface_index: row.InterfaceIndex,
+                local_ip,
+                metric,
+            };
+            if fallback.as_ref().map_or(true, |(_, m)| metric < *m) {
+                fallback = Some((route, metric));
+            }
+
+            let virtual_adapter = if_row.TunnelType != TUNNEL_TYPE_NONE
+                || (if_row.Type != IF_TYPE_ETHERNET_CSMACD
+                    && if_row.Type != IF_TYPE_IEEE80211)
+                || alias.contains("WSL")
+                || alias.contains("vEthernet")
+                || alias.contains("Hyper-V")
+                || alias.contains("Virtual")
+                || alias.contains("TAP")
+                || alias.contains("Tun2proxy")
+                || alias.contains("SingBox");
+            if !virtual_adapter && best.as_ref().map_or(true, |(_, m)| metric < *m) {
+                best = Some((route, metric));
+            }
+        }
+        FreeMibTable(table as *const _);
+        best.or(fallback).map(|(route, _)| route)
+    }
+}
+
+/// Local IPv4 of the physical adapter — used to bind poll sockets so they
+/// cannot be swallowed by the tunnel's default routes.
+pub fn physical_bind_ip() -> Option<IpAddr> {
+    detect_physical_route(Ipv4Addr::UNSPECIFIED).map(|route| IpAddr::V4(route.local_ip))
 }
 
 fn ensure_wintun(state_dir: &Path) -> Result<PathBuf> {
@@ -1436,6 +1561,14 @@ mod tests {
         assert!(cache.host_for(ip).is_none());
         cache.insert(ip, "new.example".into(), 60);
         assert_eq!(cache.host_for(ip).as_deref(), Some("new.example"));
+    }
+
+    #[test]
+    fn detects_default_route_for_poll_binding() {
+        let route = detect_physical_route(Ipv4Addr::UNSPECIFIED).expect("no IPv4 default route");
+        assert!(!route.gateway.is_unspecified());
+        assert!(!route.local_ip.is_unspecified());
+        println!("physical route: {route:?}");
     }
 
     #[test]

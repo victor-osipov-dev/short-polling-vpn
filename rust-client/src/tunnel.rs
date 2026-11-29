@@ -208,7 +208,14 @@ impl Tunnel {
         let settings = &resolved.settings;
         // Pin entry-server addresses so tunnel bookkeeping never resolves
         // through the TUN adapter (which would recurse into the tunnel).
-        let (http, server_ips) = build_client(settings, &resolved.urls).await?;
+        // In VPN (TUN) mode the poll socket must also be bound to the physical
+        // adapter, otherwise the /32 pins are not enough and poll traffic
+        // can still be swallowed by the tunnel's 0.0.0.0/1 routes.
+        #[cfg(all(feature = "gui", windows))]
+        let bind_ip = crate::tun::physical_bind_ip();
+        #[cfg(not(all(feature = "gui", windows)))]
+        let bind_ip: Option<IpAddr> = None;
+        let (http, server_ips) = build_client(settings, &resolved.urls, bind_ip).await?;
         if let Err(err) = crate::routing::refresh_rules(cache_dir, &resolved.split, &http).await {
             tracing::warn!("rules refresh failed: {err:#}");
         }
@@ -1088,6 +1095,7 @@ pub struct Status {
 async fn build_client(
     settings: &crate::store::Settings,
     urls: &[String],
+    bind_ip: Option<IpAddr>,
 ) -> Result<(reqwest::Client, Vec<IpAddr>)> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -1098,6 +1106,10 @@ async fn build_client(
         .tcp_nodelay(true)
         .danger_accept_invalid_certs(!settings.verify_tls)
         .user_agent(USER_AGENT);
+    if let Some(ip) = bind_ip {
+        builder = builder.local_address(ip);
+        tracing::info!("poll client bound to physical adapter {ip}");
+    }
     if !settings.http2 {
         builder = builder.http1_only();
     }
@@ -1121,9 +1133,33 @@ async fn build_client(
         if pinned.contains_key(host) {
             continue;
         }
-        let deadline = Duration::from_secs(6);
-        let lookup = tokio::time::timeout(deadline, tokio::net::lookup_host((host, port))).await;
-        let Ok(Ok(addrs)) = lookup else {
+        // A stale TUN adapter can leave Windows querying the dead 10.7.0.53
+        // DNS even between sessions. Try the async resolver twice, then fall
+        // back to the blocking system resolver before giving up on the pin:
+        // an unpinned hostname is guaranteed to loop through the TUN.
+        let mut resolved: Option<Vec<std::net::SocketAddr>> = None;
+        for deadline in [Duration::from_secs(10), Duration::from_secs(5)] {
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(deadline, tokio::net::lookup_host((host, port))).await
+            {
+                resolved = Some(addrs.collect());
+                break;
+            }
+        }
+        if resolved.is_none() {
+            let owned = host.to_owned();
+            let blocking = tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                (&owned[..], port)
+                    .to_socket_addrs()
+                    .ok()
+                    .map(|iter| iter.collect::<Vec<_>>())
+            });
+            if let Ok(Some(addrs)) = blocking.await {
+                resolved = Some(addrs);
+            }
+        }
+        let Some(addrs) = resolved else {
             tracing::warn!("cannot pin entry server {host}:{port}");
             continue;
         };
