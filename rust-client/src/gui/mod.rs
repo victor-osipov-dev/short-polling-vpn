@@ -357,6 +357,25 @@ impl App {
         }
     }
 
+    /// Brings the main window back from the tray and focuses it.
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        self.hide_pending = false;
+        self.hidden_flag.store(false, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// A second launch of the exe only writes a file: it cannot send window
+    /// messages across integrity levels (UIPI), so the running instance is the
+    /// one that has to show itself.
+    fn poll_show_request(&mut self, ctx: &egui::Context) {
+        if crate::single_instance::take_show_request(&self.dir) {
+            self.show_window(ctx);
+        }
+    }
+
     /// Retry tray creation with a back-off and never leave the app invisible
     /// with no tray entry point (for example when started with `--minimized`).
     fn ensure_tray(&mut self, ctx: &egui::Context) {
@@ -369,9 +388,7 @@ impl App {
             }
         }
         if self.hidden && self.tray.is_none() {
-            self.hidden = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.show_window(ctx);
         }
         if self.hidden && self.tray.is_some() {
             if self.hide_pending {
@@ -391,11 +408,7 @@ impl App {
         };
         for action in actions {
             match action {
-                TrayAction::Show => {
-                    self.hidden = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
+                TrayAction::Show => self.show_window(ctx),
                 TrayAction::Connect => {
                     if !self.shared.lock().running {
                         self.connect();
@@ -447,7 +460,10 @@ impl App {
     fn elevate(&mut self) {
         self.backend.disconnect_blocking();
         let dir = self.dir.to_string_lossy().into_owned();
-        match tun::relaunch_elevated(&["--dir".into(), dir]) {
+        // `--wait-prev` lets the elevated child wait until this process has
+        // released the single-instance mutex, otherwise it would see a
+        // "second instance" and exit immediately, leaving no window at all.
+        match tun::relaunch_elevated(&["--dir".into(), dir, "--wait-prev".into()]) {
             Ok(()) => {
                 self.quitting = true;
                 std::process::exit(0);
@@ -1968,6 +1984,7 @@ impl eframe::App for App {
             self.last_shared_running = running;
             self.tray = Tray::new(self.lang, running);
         }
+        self.poll_show_request(ctx);
         self.ensure_tray(ctx);
         self.update_tray(ctx);
         self.handle_close(ctx);

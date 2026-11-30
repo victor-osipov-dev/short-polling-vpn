@@ -39,6 +39,9 @@ struct Cli {
     /// Start the desktop app hidden in the system tray
     #[arg(long, global = true)]
     minimized: bool,
+    /// Internal: wait for the previous instance to exit (elevated relaunch)
+    #[arg(long, hide = true)]
+    wait_prev: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -242,10 +245,26 @@ async fn run(cli: Cli, dir: PathBuf) -> Result<()> {
     #[cfg(all(feature = "gui", windows))]
     if gui_mode {
         // Keep exactly one GUI process (and therefore one tray icon) per
-        // session. A second launch just raises the existing window.
-        let Some(guard) = spvpn::single_instance::acquire() else {
+        // session. A second launch asks the existing instance to show its
+        // window (also when it is hidden in the tray or runs elevated) and
+        // exits.
+        let mut guard = spvpn::single_instance::acquire();
+        if guard.is_none() && cli.wait_prev {
+            // "Restart as Administrator" spawns us while the parent still
+            // owns the mutex and exits right after the UAC prompt. Give it a
+            // moment to release the mutex instead of quitting immediately.
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                guard = spvpn::single_instance::acquire();
+                if guard.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(guard) = guard else {
+            spvpn::single_instance::request_show(&dir);
             spvpn::single_instance::raise_existing_window();
-            tracing::info!("another GUI instance is already running; exiting");
+            tracing::info!("another GUI instance is already running; showing it");
             return Ok(());
         };
         let result = spvpn::gui::run(dir, cli.minimized);
