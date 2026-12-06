@@ -43,6 +43,13 @@ pub enum Down {
     Fin,
 }
 
+/// Ошибка poll-а. `stream_broken` выставляется, когда ответ уже начался:
+/// сервер мог списать кадры из буфера, а до клиента они не дошли.
+struct PollFailure {
+    err: anyhow::Error,
+    stream_broken: bool,
+}
+
 pub struct Stats {
     pub started: Instant,
     pub polls: AtomicU64,
@@ -99,6 +106,8 @@ pub struct Session {
     pub base: String,
     pub route: Vec<String>,
     seq: AtomicU32,
+    /// Последний seq, записанный в локальный поток (уходит в X-Ack).
+    expected: AtomicU32,
     pending_new: Mutex<Option<Frame>>,
     outbox: Mutex<Outbox>,
     notify: Notify,
@@ -380,6 +389,7 @@ impl Tunnel {
             base: entry.clone(),
             route: route.clone(),
             seq: AtomicU32::new(0),
+            expected: AtomicU32::new(0),
             pending_new: Mutex::new(None),
             outbox: Mutex::new(Outbox {
                 queue: VecDeque::new(),
@@ -553,15 +563,19 @@ impl Tunnel {
                         self.stats.poll_ok.fetch_add(1, Ordering::Relaxed);
                         self.mark_success(&base);
                     }
-                    Err(err) => {
-                        let reason = format!("{err:#}");
+                    Err(failure) => {
+                        let reason = format!("{:#}", failure.err);
                         if had_frames {
                             tracing::warn!("poll {base} failed: {reason}");
                         } else {
                             tracing::debug!("health poll {base}: {reason}");
                         }
                         let quarantined = self.mark_failure(&base, &reason);
-                        if had_frames {
+                        // Ответ уже начался: сервер мог отдать кадры, которые
+                        // до нас не дошли. Без ack (старый сервер) такие сессии
+                        // надо закрыть — иначе TLS получит дырку и «страница
+                        // не открывается при зелёном индикаторе».
+                        if had_frames || failure.stream_broken {
                             self.fail_route_sessions(&base, &route, &reason);
                         }
                         if quarantined {
@@ -661,7 +675,24 @@ impl Tunnel {
         groups.into_values().collect()
     }
 
-    async fn poll(&self, base: &str, route: &[String], frames: Vec<Frame>) -> Result<bool> {
+    async fn poll(
+        &self,
+        base: &str,
+        route: &[String],
+        frames: Vec<Frame>,
+    ) -> std::result::Result<bool, PollFailure> {
+        let mut stream_broken = false;
+        let result = self.poll_inner(base, route, frames, &mut stream_broken).await;
+        result.map_err(|err| PollFailure { err, stream_broken })
+    }
+
+    async fn poll_inner(
+        &self,
+        base: &str,
+        route: &[String],
+        frames: Vec<Frame>,
+        stream_broken: &mut bool,
+    ) -> Result<bool> {
         let frames = if self.pad_polls {
             pad_frames(frames)
         } else {
@@ -704,6 +735,8 @@ impl Tunnel {
         headers.insert("X-Cid", HeaderValue::from_str(&b64u_encode(&self.client_id))?);
         headers.insert("X-Mac", HeaderValue::from_str(&mac)?);
         headers.insert("X-Proto", HeaderValue::from_static(PROTO_VERSION));
+        let ack_header = self.ack_header(base);
+        headers.insert("X-Ack", HeaderValue::from_str(&ack_header)?);
         if let Some(user) = &self.user_id {
             headers.insert("X-User", HeaderValue::from_str(&user.to_uppercase())?);
             headers.insert(
@@ -784,7 +817,28 @@ impl Tunnel {
             anyhow::bail!("unexpected content-type {content_type:?} (mask response)");
         }
 
-        let got_data = self.consume_response(resp).await?;
+        let got_data = {
+            // С этого момента сервер уже мог списать кадры из буфера:
+            // если поток оборвётся, без ack это дырка в TCP-потоке.
+            *stream_broken = true;
+            // Сервер подтверждает надёжный режим заголовком X-Proto: 3.
+            // Старый сервер ответит обычным батчем — тогда работаем как раньше.
+            let reliable = resp
+                .headers()
+                .get("X-Proto")
+                .and_then(|v| v.to_str().ok())
+                == Some("3");
+            match self.consume_response(resp, reliable).await {
+                Ok(got) => got,
+                Err(err) if reliable => {
+                    // Кадры остались в окне unacked на сервере и будут
+                    // повторены по X-Ack — поток не теряет байты.
+                    tracing::debug!("poll {base} interrupted, awaiting retransmit: {err:#}");
+                    false
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         self.stats
             .poll_latency_sum_ms
@@ -813,6 +867,26 @@ impl Tunnel {
             .unwrap_or_default()
     }
 
+    /// `X-Ack` в формате сервера: `<sid-hex>=<seq>,...`. Подтверждаем только
+    /// непрерывно принятые кадры — сервер повторит остальное.
+    fn ack_header(&self, base: &str) -> String {
+        let sids = self.sessions_for(base);
+        let sessions = self.sessions.lock();
+        let mut out = String::new();
+        for sid in sids {
+            let Some(session) = sessions.get(&sid) else {
+                continue;
+            };
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(&hex_sid(&sid));
+            out.push('=');
+            out.push_str(&session.expected.load(Ordering::Relaxed).to_string());
+        }
+        out
+    }
+
     /// Fails only sessions pinned to the same (entry, chain) pair.
     fn fail_route_sessions(&self, base: &str, route: &[String], reason: &str) {
         let sids: Vec<_> = self.sessions_for(base);
@@ -838,7 +912,7 @@ impl Tunnel {
         }
     }
 
-    async fn consume_response(&self, resp: reqwest::Response) -> Result<bool> {
+    async fn consume_response(&self, resp: reqwest::Response, reliable: bool) -> Result<bool> {
         let mut stream = resp.bytes_stream();
         let mut buf = BytesMut::new();
         let mut stream_mode: Option<bool> = None;
@@ -854,7 +928,7 @@ impl Tunnel {
                 }
             }
             if stream_mode == Some(true) {
-                got_data |= self.drain_records(&mut buf).await?;
+                got_data |= self.drain_records(&mut buf, reliable).await?;
             }
         }
         if stream_mode == Some(false) {
@@ -868,7 +942,7 @@ impl Tunnel {
         Ok(got_data)
     }
 
-    async fn drain_records(&self, buf: &mut BytesMut) -> Result<bool> {
+    async fn drain_records(&self, buf: &mut BytesMut, reliable: bool) -> Result<bool> {
         let mut got = false;
         loop {
             if buf.len() < 2 {
@@ -889,7 +963,7 @@ impl Tunnel {
                     let mut offset = 0;
                     while offset < plain.len() {
                         match Frame::decode(&plain, &mut offset) {
-                            Ok(frame) => got |= self.dispatch(frame).await?,
+                            Ok(frame) => got |= self.dispatch(frame, reliable).await?,
                             Err(err) => {
                                 tracing::warn!("bad frame in stream: {err}");
                                 break;
@@ -908,12 +982,12 @@ impl Tunnel {
         let frames = unpack_frames(&plain).context("batch unpack failed")?;
         let mut got = false;
         for frame in frames {
-            got |= self.dispatch(frame).await?;
+            got |= self.dispatch(frame, false).await?;
         }
         Ok(got)
     }
 
-    async fn dispatch(&self, frame: Frame) -> Result<bool> {
+    async fn dispatch(&self, frame: Frame, reliable: bool) -> Result<bool> {
         let sid = frame.session_id;
         if frame.flags & FLAG_DNS != 0 {
             tracing::debug!("DNS frame received (relay disabled)");
@@ -923,6 +997,25 @@ impl Tunnel {
         let Some(session) = session else {
             return Ok(false);
         };
+        // Надёжный режим: пишем только строго следующий кадр. Дубликаты
+        // (после ретрансмита) и разрывы отбрасываем — сервер повторит
+        // пропущенное, порядок восстановится. Без этого дырка в потоке
+        // ломала TLS (SEC_E_DECRYPT_FAILURE).
+        if reliable && frame.seq > 0 {
+            let expected = session.expected.load(Ordering::Acquire);
+            if frame.seq <= expected {
+                return Ok(false);
+            }
+            if frame.seq != expected + 1 {
+                tracing::debug!(
+                    "session {} out-of-order seq {} (expected {})",
+                    hex8(&sid),
+                    frame.seq,
+                    expected + 1
+                );
+                return Ok(false);
+            }
+        }
         let mut got = false;
         if frame.flags & FLAG_DATA != 0 && !frame.payload.is_empty() {
             self.stats
@@ -934,10 +1027,16 @@ impl Tunnel {
                 self.close(&sid);
                 return Ok(true);
             }
+            if reliable {
+                session.expected.store(frame.seq, Ordering::Release);
+            }
             self.touch();
             got = len > 0;
         }
         if frame.flags & FLAG_FIN != 0 {
+            if reliable {
+                session.expected.store(frame.seq, Ordering::Release);
+            }
             let _ = session.down_tx.try_send(Down::Fin);
             self.close(&sid);
         }
@@ -1196,6 +1295,10 @@ fn epoch_millis() -> u64 {
 
 fn hex8(sid: &[u8; SESSION_ID_LEN]) -> String {
     sid[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_sid(sid: &[u8; SESSION_ID_LEN]) -> String {
+    sid.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Best-effort human-readable target for logs (`ip:port` stays unchanged).

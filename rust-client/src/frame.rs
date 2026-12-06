@@ -15,7 +15,7 @@ pub const FLAG_PAD: u8 = 0x10;
 
 pub const SESSION_ID_LEN: usize = 16;
 pub const HEADER_LEN: usize = SESSION_ID_LEN + 4 + 1 + 4;
-pub const PROTO_VERSION: &str = "2";
+pub const PROTO_VERSION: &str = "3";
 pub const RESP_STREAM_MAGIC: [u8; 2] = [0x02, 0x00];
 
 const PAD_TARGETS: [usize; 7] = [192, 256, 320, 384, 512, 640, 768];

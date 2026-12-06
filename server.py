@@ -24,6 +24,7 @@ import re
 import socket
 import struct
 import time
+from collections import deque
 
 import aiohttp
 from aiohttp import web
@@ -48,6 +49,40 @@ logger = logging.getLogger("vpn-server")
 # огромного тела ответа (лечит WinError 64 на больших ответах).
 STREAM_RECORD_SIZE = 60000
 AES_GCM_OVERHEAD = 12 + 16  # nonce + tag
+
+# X-Proto: 3 — надёжный режим. Сервер держит окно неподтверждённых кадров
+# (unacked) и повторяет их, пока клиент не пришлёт X-Ack с последним
+# непрерывно полученным seq. Без этого потерянный ответ poll-а навсегда
+# вырезал кусок TCP-потока: TLS получал дырку и падал с
+# SEC_E_DECRYPT_FAILURE / ERR_SSL_CIPHER_OPERATION_FAILED.
+PROTO_RELIABLE = "3"
+
+# Переотправка кадра, не подтверждённого за это время.
+RELIABLE_RTO_SECONDS = 0.4
+# Максимальный размер одного кадра в надёжном режиме: кадр должен целиком
+# влезать в один рекорд, иначе ack по seq не может быть атомарным.
+RELIABLE_CHUNK_SIZE = STREAM_RECORD_SIZE
+
+
+def parse_acks(raw: str) -> dict[bytes, int]:
+    """X-Ack: '<sid-hex>=<seq>,<sid-hex>=<seq>'. Битый заголовок просто
+    игнорируется — доверять ему всё равно нельзя сильнее, чем HMAC."""
+    acks: dict[bytes, int] = {}
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item or "=" not in item:
+            continue
+        sid_hex, _, seq_raw = item.partition("=")
+        if len(sid_hex) != 32:
+            continue
+        try:
+            sid = bytes.fromhex(sid_hex)
+            seq = int(seq_raw)
+        except ValueError:
+            continue
+        if seq >= 0:
+            acks[sid] = seq
+    return acks
 
 
 def _auth_session_key(user_id: str, device_id: str) -> bytes:
@@ -289,7 +324,7 @@ async def relay_forward(app, request: web.Request, route: list[str],
     if not base or not secret:
         return fake_response(request)
     headers = {}
-    for key in ("X-Cid", "X-Mac", "X-Proto", "X-Data", "X-User", "X-Device"):
+    for key in ("X-Cid", "X-Mac", "X-Proto", "X-Data", "X-User", "X-Device", "X-Ack"):
         value = request.headers.get(key)
         if value is not None:
             headers[key] = value
@@ -313,7 +348,7 @@ async def relay_forward(app, request: web.Request, route: list[str],
             async with session.post(url, data=body, headers=headers) as resp:
                 payload = await resp.read()
                 out_headers = {}
-                for key in ("Content-Type", "Cache-Control"):
+                for key in ("Content-Type", "Cache-Control", "X-Proto"):
                     if key in resp.headers:
                         out_headers[key] = resp.headers[key]
                 return web.Response(status=resp.status, body=payload, headers=out_headers)
@@ -435,6 +470,13 @@ class ServerSession:
         self.fin_pending = False
         self.closed = False
         self.pump_task: asyncio.Task | None = None
+        # Окно надёжной доставки (X-Proto: 3): кадры, отправленные клиенту,
+        # но ещё не подтверждённые. Элемент: [seq, payload|None, sent_at,
+        # attempts, flags].
+        self.unacked: deque = deque()
+        self.unacked_bytes = 0
+        self.acked = 0
+        self.fin_seq: int | None = None
 
     def next_seq(self) -> int:
         self.seq += 1
@@ -454,13 +496,18 @@ class ServerSession:
 
 class SessionManager:
     def __init__(self, max_chunk_bytes: int, idle_timeout: int, dns_resolver: str = "8.8.8.8",
-                 dns_port: int = 53):
+                 dns_port: int = 53, max_frames: int = 16):
         self.clients: dict = {}   # client_id -> {session_id: ServerSession}
         self.last_seen: dict = {}  # client_id -> monotonic timestamp
         self.lock = asyncio.Lock()
         self.max_chunk_bytes = max_chunk_bytes
+        self.max_frames = max(1, max_frames)
         self._incoming_cap = max_chunk_bytes * 2  # мягкий предел буфера сессии (backpressure)
         self._pending_data_cap = max_chunk_bytes * 16  # предел накопления данных для pending-сессии
+        # Надёжный режим (X-Proto: 3).
+        self.reliable_chunk = min(max_chunk_bytes, RELIABLE_CHUNK_SIZE)
+        self.reliable_window = max(self.reliable_chunk * 8, 512 * 1024)
+        self.reliable_rto = RELIABLE_RTO_SECONDS
         self.idle_timeout = idle_timeout
         self._pending_opens: dict[bytes, set[bytes]] = {}
         self._pending_data: dict[bytes, dict[bytes, list[bytes]]] = {}
@@ -611,7 +658,7 @@ class SessionManager:
                 # накопленное — иначе буфер сессии растёт безгранично (OOM).
                 while True:
                     async with self.lock:
-                        full = len(sess.incoming) > self._incoming_cap
+                        full = (len(sess.incoming) + sess.unacked_bytes) > self._incoming_cap
                     if not full:
                         break
                     await asyncio.sleep(0.05)
@@ -672,8 +719,10 @@ class SessionManager:
             last_error = ValueError(f"bad reply len {len(reply) if reply else 0}")
         logger.error(f"[server] DNS resolve failed for sid {session_id.hex()[:8]}: {last_error}")
 
-    async def collect_outgoing(self, client_id: bytes):
+    async def collect_outgoing(self, client_id: bytes, acks: dict[bytes, int] | None = None):
         frames = []
+        reliable = acks is not None
+        now = time.monotonic()
         async with self.lock:
             dns_replies = self._dns_replies.pop(client_id, {})
             for sid, payload in dns_replies.items():
@@ -681,6 +730,46 @@ class SessionManager:
             sessions = self.clients.get(client_id, {})
             dead = []
             for sid, sess in sessions.items():
+                if reliable:
+                    # Подтверждённые кадры больше не нужны.
+                    ack = acks.get(sid, 0)
+                    while sess.unacked and sess.unacked[0][0] <= ack:
+                        item = sess.unacked.popleft()
+                        sess.unacked_bytes -= len(item[1] or b"")
+                    sess.acked = max(sess.acked, min(ack, sess.seq))
+
+                    # Новые данные — в окно и в ответ.
+                    while (sess.incoming
+                           and sess.unacked_bytes < self.reliable_window
+                           and len(frames) < self.max_frames):
+                        chunk = bytes(sess.incoming[: self.reliable_chunk])
+                        del sess.incoming[: len(chunk)]
+                        sess.seq += 1
+                        sess.unacked.append([sess.seq, chunk, now, 1, FLAG_DATA])
+                        sess.unacked_bytes += len(chunk)
+                        frames.append(Frame(sid, sess.seq, FLAG_DATA, chunk))
+
+                    # Повтор неподтверждённого кадра (не больше одного за poll).
+                    if len(frames) < self.max_frames:
+                        for item in sess.unacked:
+                            if now - item[2] < self.reliable_rto:
+                                continue
+                            item[2] = now
+                            item[3] += 1
+                            frames.append(Frame(sid, item[0], item[4], item[1] or b""))
+                            break
+
+                    # FIN тоже часть окна: потерянный FIN = вечно висящий сокет.
+                    if ((sess.fin_pending or sess.closed)
+                            and not sess.incoming and sess.fin_seq is None):
+                        sess.seq += 1
+                        sess.fin_seq = sess.seq
+                        sess.unacked.append([sess.seq, None, now, 1, FLAG_FIN])
+                        frames.append(Frame(sid, sess.seq, FLAG_FIN, b""))
+                    elif sess.fin_seq is not None and sess.acked >= sess.fin_seq:
+                        dead.append(sid)
+                    continue
+
                 if sess.incoming:
                     chunk = bytes(sess.incoming[: self.max_chunk_bytes])
                     del sess.incoming[: len(chunk)]
@@ -900,10 +989,15 @@ async def poll_handler(request: web.Request):
             logger.warning("400 bad payload: %s", e)
         return web.Response(status=400, text="bad payload")
 
-    await mgr.handle_incoming(session_client, frames, egress=egress)
-    out_frames = await mgr.collect_outgoing(session_client)
+    # X-Proto: 3 — клиент умеет подтверждать приём (X-Ack). Тогда сервер
+    # хранит окно неподтверждённых кадров и повторяет потерянные.
+    proto = request.headers.get("X-Proto", "1")
+    acks = parse_acks(request.headers.get("X-Ack", "")) if proto == PROTO_RELIABLE else None
 
-    if request.headers.get("X-Proto", "1") == PROTO_VERSION:
+    await mgr.handle_incoming(session_client, frames, egress=egress)
+    out_frames = await mgr.collect_outgoing(session_client, acks)
+
+    if proto in (PROTO_VERSION, PROTO_RELIABLE):
         # Потоковый формат: magic + независимо зашифрованные рекорды.
         # Стримим по частям с заранее известным Content-Length, чтобы не держать
         # весь ответ в памяти (OOM на больших закачках при 1GB RAM сервера).
@@ -913,11 +1007,18 @@ async def poll_handler(request: web.Request):
         resp = web.StreamResponse(status=200)
         resp.content_type = "application/octet-stream"
         resp.content_length = total
+        if acks is not None:
+            resp.headers["X-Proto"] = PROTO_RELIABLE
         await resp.prepare(request)
-        await resp.write(RESP_STREAM_MAGIC)
-        for plain in iter_stream_records(out_frames):
-            rec = encrypt(enc_key, plain)
-            await resp.write(struct.pack("!H", len(rec)) + rec)
+        try:
+            await resp.write(RESP_STREAM_MAGIC)
+            for plain in iter_stream_records(out_frames):
+                rec = encrypt(enc_key, plain)
+                await resp.write(struct.pack("!H", len(rec)) + rec)
+        except (ConnectionError, ConnectionResetError, asyncio.CancelledError):
+            # Клиент оборвал ответ (таймаут/смена сети). Данные остались в
+            # окне unacked и будут повторены по X-Ack.
+            logger.debug("poll response aborted by client")
         return resp
 
     resp_batch = pack_frames(out_frames)
@@ -964,6 +1065,7 @@ def build_app(cfg: dict) -> web.Application:
         idle_timeout=int(server_cfg.get("idle_timeout_seconds", 120)),
         dns_resolver=str(server_cfg.get("dns_resolver", "8.8.8.8:53,1.1.1.1:53")),
         dns_port=int(server_cfg.get("dns_resolver_port", 53)),
+        max_frames=int(server_cfg.get("max_frames_per_poll", 16)),
     )
     poll_path = server_cfg.get("poll_path", "/poll")
     app.router.add_route("GET", poll_path, poll_handler)
