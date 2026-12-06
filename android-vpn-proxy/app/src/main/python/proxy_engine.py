@@ -35,9 +35,10 @@ FLAG_FIN = 4
 FLAG_DNS = 8
 FLAG_PAD = 16
 SESSION_ID_LEN = 16
-# Клиент шлёт X-Proto: 2, сервер возвращает потоковый ответ:
-# magic + записи [2B len][AESGCM(кадр)], каждая расшифровывается независимо.
-PROTO_VERSION = "2"
+# Клиент шлёт X-Proto: 3 — потоковый ответ плюс подтверждения (X-Ack):
+# сервер держит окно неподтверждённых кадров и повторяет потерянные, поэтому
+# обрыв poll-ответа больше не вырезает кусок TCP-потока (и не ломает TLS).
+PROTO_VERSION = "3"
 RESP_STREAM_MAGIC = b"\x02\x00"
 _FRAME_HEADER_FMT = "!16sIBI"
 _FRAME_HEADER_LEN = struct.calcsize(_FRAME_HEADER_FMT)
@@ -180,6 +181,8 @@ class ClientSession:
         self.pending_new = None
         self.closed = False
         self.fin_sent = False
+        # Последний seq, записанный в локальный поток (уходит в X-Ack).
+        self.expected = 0
         # Входной URL, за которым закреплена сессия (per-session affinity).
         self.server_base: str = ""
         # Полная цепочка node_id для relay-маршрута.
@@ -679,6 +682,17 @@ class ClientTunnel:
         finally:
             self._health_inflight.discard(url_base)
 
+    async def _ack_header(self, url_base: str) -> str:
+        """X-Ack: '<sid-hex>=<seq>,...' для сессий, закреплённых за этим URL.
+
+        Подтверждаем только непрерывно принятые кадры — сервер повторит
+        остальное. Без этого потерянный poll навсегда вырезал кусок потока.
+        """
+        async with self.lock:
+            items = [(sid, sess.expected) for sid, sess in self.sessions.items()
+                     if (sess.server_base or self.server_base) == url_base]
+        return ",".join(f"{sid.hex()}={expected}" for sid, expected in items)
+
     async def _poll_base(self, url_base: str, frames_to_send,
                          route: tuple[str, ...] = (),
                          timeout: float | None = None) -> None:
@@ -700,7 +714,8 @@ class ClientTunnel:
             mac = sign(self.hmac_key, self.client_id + route_bytes + ts.encode() + blob)
 
         params = {"t": ts}
-        headers = {"X-Cid": b64u_encode(self.client_id), "X-Mac": mac, "X-Proto": PROTO_VERSION}
+        headers = {"X-Cid": b64u_encode(self.client_id), "X-Mac": mac,
+                   "X-Proto": PROTO_VERSION, "X-Ack": await self._ack_header(url_base)}
         if self.user_id:
             # CDN (TurboFlare) отдаёт 403, если в заголовке UUID в нижнем
             # регистре; верхний регистр проходит, сервер приводит обратно.
@@ -724,6 +739,8 @@ class ClientTunnel:
         self._poll_count += 1
         if self._poll_count % 25 == 0:
             logger.debug(f"Poll TS={ts} (device time: {time.ctime(now)})")
+        stream_started = False
+        reliable = False
         try:
             async with self.http.stream(self.poll_method, url_base + self._random_path(), **kwargs) as resp:
                 # Пытаемся синхронизировать время по заголовку Date от сервера
@@ -755,20 +772,29 @@ class ClientTunnel:
                                                     bool(frames_to_send))
                     return
                 self._mark_success(url_base)
-                await self._handle_stream_response(resp)
+                # Сервер подтверждает надёжный режим заголовком X-Proto: 3.
+                reliable = resp.headers.get("X-Proto") == PROTO_VERSION
+                stream_started = True
+                await self._handle_stream_response(resp, reliable)
         except Exception as e:
             self._mark_failure(url_base)
             if "403" in str(e):
                 pass # Already logged
             else:
                 self.log(f"poll request failed ({url_base}): {e}")
-            await self._handle_base_failure(url_base, str(e), bool(frames_to_send))
+            # Если поток уже начал приниматься, сервер мог отдать кадры,
+            # которые до нас не дошли. В надёжном режиме он их повторит,
+            # иначе сессии надо закрыть, чтобы TLS не получил дырку.
+            await self._handle_base_failure(
+                url_base, str(e), bool(frames_to_send),
+                stream_broken=stream_started and not reliable)
 
-    async def _handle_base_failure(self, url_base: str, reason: str, had_frames: bool) -> None:
+    async def _handle_base_failure(self, url_base: str, reason: str, had_frames: bool,
+                                   stream_broken: bool = False) -> None:
         """Закрывает сессии, закреплённые за упавшим URL, если в запросе
         были их данные или URL уже ушёл в карантин."""
         quarantined = self._url_cooldown_until.get(url_base, 0) > time.time()
-        if had_frames or quarantined:
+        if had_frames or quarantined or stream_broken:
             await self._fail_base_sessions(url_base, reason)
 
     async def _fail_base_sessions(self, url_base: str, reason: str) -> None:
@@ -786,7 +812,7 @@ class ClientTunnel:
         if closed:
             self.log(f"closed {closed} session(s) pinned to failed URL {url_base} ({reason})")
 
-    async def _handle_stream_response(self, resp):
+    async def _handle_stream_response(self, resp, reliable: bool = False):
         buf = bytearray()
         mode = "unknown"  # unknown | stream | batch
         first_record = True
@@ -823,7 +849,7 @@ class ClientTunnel:
                     continue
                 first_record = False
                 records += 1
-                reply = await self._dispatch_single_frame(frame)
+                reply = await self._dispatch_single_frame(frame, reliable)
                 if reply:
                     dns_replies.append(reply)
         if mode == "batch":
@@ -836,7 +862,7 @@ class ClientTunnel:
                     logger.error(f"decrypt/unpack error: {e!r}")
                 else:
                     for f in incoming_frames:
-                        reply = await self._dispatch_single_frame(f)
+                        reply = await self._dispatch_single_frame(f, False)
                         if reply:
                             dns_replies.append(reply)
         else:
@@ -852,7 +878,7 @@ class ClientTunnel:
             except Exception as e:
                 logger.error(f"[dns] failed to send reply to {addr}: {e}")
 
-    async def _dispatch_single_frame(self, f):
+    async def _dispatch_single_frame(self, f, reliable: bool = False):
         if f.flags & FLAG_DNS:
             async with self.lock:
                 entry = self._dns_pending.pop(f.session_id, None)
@@ -868,6 +894,17 @@ class ClientTunnel:
         if not sess:
             return None
 
+        # Надёжный режим: пишем только строго следующий кадр. Дубликаты
+        # (после ретрансмита) и разрывы отбрасываем — сервер повторит
+        # пропущенное. Без этого дырка в потоке ломала TLS.
+        if reliable and f.seq > 0 and (f.flags & (FLAG_DATA | FLAG_FIN)):
+            if f.seq <= sess.expected:
+                return None
+            if f.seq != sess.expected + 1:
+                logger.debug(f"session {sid} out-of-order seq {f.seq} "
+                             f"(expected {sess.expected + 1})")
+                return None
+
         if (f.flags & FLAG_DATA) and f.payload:
             try:
                 sess.writer.write(f.payload)
@@ -876,8 +913,12 @@ class ClientTunnel:
                 logger.error(f"session {sid} write error, dropping session: {e}")
                 await self._drop_session(f.session_id)
                 return None
+            if reliable:
+                sess.expected = f.seq
             self._last_activity = time.monotonic()
         if f.flags & FLAG_FIN:
+            if reliable:
+                sess.expected = f.seq
             try:
                 sess.writer.close()
             except Exception:
