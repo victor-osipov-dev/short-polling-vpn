@@ -25,3 +25,7 @@ desktop-app/
 
 # GitHub Pages serves the Windows client from docs/downloads/
 !docs/downloads/*.exe
+
+# Android signing keys - never commit
+vpn-android-signing-keys.zip
+vpn-android-signing-keys/

@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -13,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.InetAddress
 
 class TunService : VpnService() {
 
@@ -23,6 +25,141 @@ class TunService : VpnService() {
         const val ACTION_STOP = "com.vpnproxy.TUN_STOP"
         const val VPN_ADDR = "10.8.0.2"
         const val VPN_MTU = 1500
+    }
+
+    private data class Ipv4Prefix(val network: Long, val length: Int)
+
+    private fun formatIpv4(value: Long): String =
+        "${(value ushr 24) and 0xFF}.${(value ushr 16) and 0xFF}.${(value ushr 8) and 0xFF}.${value and 0xFF}"
+
+    private fun ipv4ToLong(text: String): Long? {
+        val parts = text.trim().split('.')
+        if (parts.size != 4) return null
+        var value = 0L
+        for (part in parts) {
+            val octet = part.toIntOrNull() ?: return null
+            if (octet !in 0..255) return null
+            value = (value shl 8) or octet.toLong()
+        }
+        return value
+    }
+
+    private fun parseIpv4Prefix(text: String): Ipv4Prefix? {
+        val pieces = text.trim().split('/')
+        if (pieces.size > 2) return null
+        val ip = ipv4ToLong(pieces[0]) ?: return null
+        val length = if (pieces.size == 2) pieces[1].toIntOrNull() ?: return null else 32
+        if (length !in 0..32) return null
+        val mask = if (length == 0) 0L else (0xFFFFFFFFL shl (32 - length)) and 0xFFFFFFFFL
+        return Ipv4Prefix(ip and mask, length)
+    }
+
+    /**
+     * Supports IPv4 addresses, IPv4 CIDR networks and hostnames (resolved to
+     * IPv4 /32 routes). Hostname resolution runs on a worker thread with a
+     * short timeout so it is safe on the service main thread.
+     */
+    private fun resolveExcludedIpv4(entries: List<String>): List<Ipv4Prefix> {
+        val result = linkedSetOf<Ipv4Prefix>()
+        for (raw in entries) {
+            val value = raw.trim()
+            if (value.isEmpty()) continue
+            val parsed = parseIpv4Prefix(value)
+            if (parsed != null) {
+                result.add(parsed)
+                continue
+            }
+            val resolved = java.util.concurrent.CopyOnWriteArrayList<Ipv4Prefix>()
+            val worker = Thread({
+                try {
+                    for (address in InetAddress.getAllByName(value)) {
+                        val bytes = address.address
+                        if (bytes.size == 4) {
+                            var ip = 0L
+                            for (b in bytes) ip = (ip shl 8) or (b.toLong() and 0xFF)
+                            resolved.add(Ipv4Prefix(ip, 32))
+                        }
+                    }
+                } catch (e: Exception) {
+                    log("exclude: cannot resolve $value: ${e.message}")
+                }
+            }, "vpn-exclude-dns")
+            worker.isDaemon = true
+            worker.start()
+            worker.join(2500)
+            if (worker.isAlive) {
+                log("exclude: resolve timeout for $value")
+            } else {
+                result.addAll(resolved)
+            }
+        }
+        return result.toList()
+    }
+
+    private fun appendRangeAsCidrs(out: MutableList<Pair<String, Int>>, from: Long, to: Long) {
+        var start = from
+        while (start <= to) {
+            var hostBits = if (start == 0L) 32 else Integer.numberOfTrailingZeros(start.toInt())
+            while (hostBits > 0 && start + (1L shl hostBits) - 1L > to) hostBits--
+            out.add(formatIpv4(start) to (32 - hostBits))
+            start += (1L shl hostBits)
+        }
+    }
+
+    /** IPv4 CIDRs covering 0.0.0.0/0 minus the excluded prefixes (for API < 33). */
+    private fun complementIpv4Routes(excluded: List<Ipv4Prefix>): List<Pair<String, Int>> {
+        val maxIp = 0xFFFFFFFFL
+        val ranges = excluded.map { p ->
+            val hostBits = 32 - p.length
+            val end = p.network or if (hostBits == 32) maxIp else ((1L shl hostBits) - 1L)
+            p.network to end
+        }.sortedBy { it.first }
+        val merged = mutableListOf<Pair<Long, Long>>()
+        for (range in ranges) {
+            if (merged.isEmpty() || range.first > merged.last().second + 1L) {
+                merged.add(range)
+            } else {
+                val last = merged.last()
+                merged[merged.lastIndex] = last.first to maxOf(last.second, range.second)
+            }
+        }
+        val out = mutableListOf<Pair<String, Int>>()
+        var cursor = 0L
+        for ((start, end) in merged) {
+            if (start > cursor) appendRangeAsCidrs(out, cursor, start - 1L)
+            if (end >= cursor) cursor = end + 1L
+        }
+        if (cursor <= maxIp) appendRangeAsCidrs(out, cursor, maxIp)
+        return out
+    }
+
+    private fun applyIpv4Routes(builder: VpnService.Builder, exclusions: List<Ipv4Prefix>) {
+        if (exclusions.isEmpty()) {
+            builder.addRoute("0.0.0.0", 0)
+            return
+        }
+        val description = exclusions.joinToString(", ") { "${formatIpv4(it.network)}/${it.length}" }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            builder.addRoute("0.0.0.0", 0)
+            for (prefix in exclusions) {
+                try {
+                    val address = InetAddress.getByAddress(byteArrayOf(
+                        ((prefix.network ushr 24) and 0xFF).toByte(),
+                        ((prefix.network ushr 16) and 0xFF).toByte(),
+                        ((prefix.network ushr 8) and 0xFF).toByte(),
+                        (prefix.network and 0xFF).toByte(),
+                    ))
+                    builder.excludeRoute(IpPrefix(address, prefix.length))
+                } catch (e: Exception) {
+                    log("excludeRoute failed for $description: ${e.message}")
+                }
+            }
+            log("VPN route exclusions (excludeRoute): $description")
+        } else {
+            val routes = complementIpv4Routes(exclusions)
+            for ((address, length) in routes) builder.addRoute(address, length)
+            log("VPN route exclusions (complement, ${routes.size} routes): $description")
+        }
     }
 
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -66,11 +203,12 @@ class TunService : VpnService() {
         val notification = buildNotification("Starting VPN...")
         startForeground(NOTIFICATION_ID, notification)
 
+        val excludedIpv4 = resolveExcludedIpv4(profile.config.vpnExclude)
         val builder = Builder().apply {
             setSession("tun2socks")
             setMtu(VPN_MTU)
             addAddress(VPN_ADDR, 24)
-            addRoute("0.0.0.0", 0)
+            applyIpv4Routes(this, excludedIpv4)
             try {
                 addRoute("::", 0)
             } catch (_: Exception) {

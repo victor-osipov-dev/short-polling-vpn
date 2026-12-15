@@ -1145,6 +1145,7 @@ fun SimpleConfigTab(
     val scroll = rememberScrollState()
     var subUrl by remember { mutableStateOf(cfg.subscriptionUrl) }
     var subStatus by remember { mutableStateOf("") }
+    var excludeText by remember { mutableStateOf(cfg.vpnExclude.joinToString("\n")) }
     val scope = rememberCoroutineScope()
 
     fun save(c: ProxyConfig) {
@@ -1182,7 +1183,10 @@ fun SimpleConfigTab(
                 }
             }
             val updated = result.second
-            if (updated != null) cfg = updated
+            if (updated != null) {
+                cfg = updated
+                excludeText = updated.vpnExclude.joinToString("\n")
+            }
             subStatus = result.first
         }
     }
@@ -1268,6 +1272,28 @@ fun SimpleConfigTab(
                 }
             }
         }
+
+        Text(tr("Exclude from VPN (IP / CIDR / domain)", "Не забирать в VPN (IP / CIDR / домен)"),
+             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+        ConfigTextField(
+            label = tr("One per line or comma-separated", "По одному в строке или через запятую"),
+            value = excludeText,
+            singleLine = false,
+        ) { newText ->
+            excludeText = newText
+            val list = newText
+                .split('\n', ',', ';', ' ', '\t')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            save(cfg.copy(vpnExclude = list))
+        }
+        Text(
+            tr("Traffic to these IPv4 addresses, subnets or domains bypasses the VPN tunnel and goes directly through the physical network. Domains are resolved when connecting. Changes apply after reconnecting.",
+               "Трафик к этим IPv4-адресам, подсетям и доменам идёт мимо VPN-туннеля напрямую через физическую сеть. Домены резолвятся при подключении. Изменения применяются после переподключения."),
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+        )
 
         Text(tr("Server URLs:", "Серверные URL:"),
              color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))

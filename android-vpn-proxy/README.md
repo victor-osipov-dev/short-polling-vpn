@@ -28,10 +28,18 @@ APK will be at `app/build/outputs/apk/debug/app-debug.apk`.
      reconnecting.
    - **Connection**: fill in individual fields (server URL, PSK, etc.)
      for the active profile. Changes are saved automatically on every edit.
-     Each URL has a checkbox — uncheck it to temporarily exclude that URL
+     Each URL has a checkbox - uncheck it to temporarily exclude that URL
      from rotation (the choice is persisted). Below the list, **URL status**
      shows whether each URL is active, disabled or quarantined, its current
      error count, and a **Reset errors** button (available while connected).
+     **Exclude from VPN (IP / CIDR / domain)** lets you enter destinations
+     (one per line or comma-separated) that must bypass the VPN tunnel and
+     go directly through the physical network - useful for LAN resources or
+     relays that need UDP (for example a TailRemote relay server). Hostnames
+     are resolved at connect time; changes apply after reconnecting. On
+     Android 13+ this uses `VpnService.Builder.excludeRoute`, on older
+     versions the app adds complement IPv4 routes. The same list is stored
+     as `vpn_exclude` in the profile config / raw JSON.
    - **Advanced**: paste/edit the full JSON config (server block is
      ignored, only client + security sections are used), or set the URL
      quarantine time and failure threshold with the numeric fields at the

@@ -47,6 +47,10 @@ data class ProxyConfig(
     // Нужны Python-движку, чтобы имя маршрута превращалось в цепочку URL.
     val nodesJson: String = "",
     val routesJson: String = "",
+    // IPv4-адреса/подсети/домены, которые VpnService не забирает в туннель
+    // (идут напрямую через физический интерфейс). Нужно для доступа к
+    // relay-серверу TailRemote при включённом VPN, включая UDP WebRTC.
+    val vpnExclude: List<String> = listOf("157.228.134.211/32"),
 ) {
     fun effectiveServerUrls(): List<String> =
         if (serverUrls.isNotEmpty()) serverUrls else listOf(serverUrl)
@@ -81,6 +85,7 @@ data class ProxyConfig(
             if (routesJson.isNotBlank()) {
                 runCatching { put("routes", JSONArray(routesJson)) }
             }
+            put("vpn_exclude", JSONArray().apply { vpnExclude.forEach { put(it) } })
             put("client", JSONObject().apply {
                 put("socks5", JSONObject().apply {
                     put("bind_host", socksBindHost)
@@ -180,6 +185,9 @@ data class ProxyConfig(
                 routingOptions = obj.optString("routing_options", defaults.routingOptions),
                 nodesJson = obj.optJSONArray("nodes")?.toString() ?: defaults.nodesJson,
                 routesJson = obj.optJSONArray("routes")?.toString() ?: defaults.routesJson,
+                vpnExclude = obj.optJSONArray("vpn_exclude")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optString(it).trim().ifEmpty { null } }
+                } ?: defaults.vpnExclude,
             )
         }
     }
