@@ -106,6 +106,7 @@ pub fn run(dir: PathBuf, minimized: bool) -> Result<()> {
             .map(|s| s.settings.ui_start_minimized)
             .unwrap_or(false);
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([380.0, 560.0])

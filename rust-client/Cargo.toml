@@ -49,7 +49,7 @@ ratatui = { version = "0.29", optional = true }
 crossterm = { version = "0.28", optional = true }
 
 # Desktop GUI and native TUN (Windows).
-eframe = { version = "0.37", optional = true, default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.37", optional = true, default-features = false, features = ["glow", "wgpu", "default_fonts"] }
 tray-icon = { version = "0.25", optional = true, default-features = false }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 netstack-smoltcp = { version = "0.2.5", optional = true }
