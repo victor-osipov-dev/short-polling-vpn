@@ -47,7 +47,49 @@ fn main() {
         println!("cargo:warning=rc.exe failed, the executable keeps the default icon");
         return;
     }
-    println!("cargo:rustc-link-arg={}", res.display());
+    // The GNU linker (x86_64-pc-windows-gnu) cannot consume MSVC .res files
+    // directly; cvtres converts the resource to a COFF object first.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        let Some(cvtres) = find_cvtres() else {
+            println!("cargo:warning=cvtres.exe not found, the executable keeps the default icon");
+            return;
+        };
+        let obj = out.join("spvpn.obj");
+        let status = Command::new(&cvtres)
+            .arg("/NOLOGO")
+            .arg(format!("/MACHINE:{}", arch.to_uppercase()))
+            .arg(format!("/OUT:{}", obj.display()))
+            .arg(&res)
+            .status()
+            .expect("run cvtres.exe");
+        if !status.success() || !obj.is_file() {
+            println!("cargo:warning=cvtres.exe failed, the executable keeps the default icon");
+            return;
+        }
+        println!("cargo:rustc-link-arg={}", obj.display());
+    } else {
+        println!("cargo:rustc-link-arg={}", res.display());
+    }
+}
+
+fn find_cvtres() -> Option<PathBuf> {
+    if let Ok(output) = Command::new("where").arg("cvtres.exe").output() {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let path = PathBuf::from(line.trim());
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    [
+        r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\cvtres.exe",
+        r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\cvtres.exe",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|path| path.is_file())
 }
 
 fn find_rc(arch: &str) -> Option<PathBuf> {
