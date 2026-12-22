@@ -278,6 +278,9 @@ class ClientTunnel:
         self._poll_count = 0
         self._health_inflight: set[str] = set()
         self.socks_bind_host = client_cfg.get("socks5", {}).get("bind_host", "127.0.0.1")
+        self.tx_bytes = 0
+        self.rx_bytes = 0
+        self.started_at = time.time()
 
     def set_log_callback(self, cb):
         self._on_log = cb
@@ -313,6 +316,7 @@ class ClientTunnel:
         payload = data[offset:]
         if len(payload) < 12:
             return
+        self.tx_bytes += len(payload)
         prefix = data[:offset]
         sid = new_session_id()
         frame = Frame(sid, 0, FLAG_DNS, payload)
@@ -363,6 +367,7 @@ class ClientTunnel:
         return sid
 
     async def feed_outgoing(self, sid: bytes, data: bytes):
+        self.tx_bytes += len(data)
         async with self.lock:
             sess = self.sessions.get(sid)
             if sess:
@@ -874,6 +879,7 @@ class ClientTunnel:
                     transport.sendto(prefix + payload, addr)
                 else:
                     self._dns_transport.sendto(payload, addr)
+                self.rx_bytes += len(payload)
                 logger.debug(f"[dns] reply {len(payload)}B to {addr}")
             except Exception as e:
                 logger.error(f"[dns] failed to send reply to {addr}: {e}")
@@ -915,6 +921,7 @@ class ClientTunnel:
                 return None
             if reliable:
                 sess.expected = f.seq
+            self.rx_bytes += len(f.payload)
             self._last_activity = time.monotonic()
         if f.flags & FLAG_FIN:
             if reliable:
@@ -1473,6 +1480,20 @@ def stop():
 
 def is_running() -> bool:
     return _thread is not None and _thread.is_alive()
+
+
+def get_stats() -> str:
+    """Счётчики для уведомления Android: трафик, сессии, аптайм."""
+    tunnel = _tunnel
+    if tunnel is None:
+        return "{}"
+    return json.dumps({
+        "tx": int(getattr(tunnel, "tx_bytes", 0)),
+        "rx": int(getattr(tunnel, "rx_bytes", 0)),
+        "sessions": len(tunnel.sessions),
+        "polls": int(getattr(tunnel, "_poll_count", 0)),
+        "uptime": max(0, int(time.time() - getattr(tunnel, "started_at", time.time()))),
+    })
 
 
 def get_url_status() -> str:

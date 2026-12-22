@@ -1,14 +1,20 @@
 package com.vpnproxy
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -63,7 +69,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -71,6 +79,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONObject
@@ -78,6 +89,12 @@ import java.util.Locale
 import java.util.UUID
 
 data class LogEntry(val id: Long, val text: String)
+
+data class UpdateInfo(
+    val version: String,
+    val apkUrl: String?,
+    val releaseUrl: String,
+)
 
 private fun appVersion(context: Context): String = try {
     @Suppress("DEPRECATION")
@@ -118,10 +135,22 @@ object L {
 private fun tr(en: String, ru: String): String = L.t(en, ru)
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private const val UPDATE_CHANNEL_ID = "update_channel"
+        private const val UPDATE_NOTIFICATION_ID = 3
+    }
+
     private lateinit var configManager: ConfigManager
     private var logSeq = 0L
     private val logs = mutableStateListOf<LogEntry>()
-    private val updateAvailable = mutableStateOf<String?>(null)
+    private val updateAvailable = mutableStateOf<UpdateInfo?>(null)
+    private val updateDownloading = mutableStateOf(false)
+    private val updateProgress = mutableStateOf(-1)
+    private val updateError = mutableStateOf<String?>(null)
+    private val autoUpdatePrompt = mutableStateOf(false)
+    private val installPermissionPrompt = mutableStateOf(false)
+    private var pendingUpdateInfo: UpdateInfo? = null
+    private var updateDownloadStarted = false
     private val logReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             intent?.getStringExtra("msg")?.let { msg ->
@@ -192,6 +221,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val info = pendingUpdateInfo
+        pendingUpdateInfo = null
+        if (info != null) {
+            if (canInstallPackages()) {
+                startUpdateDownload(info)
+            } else {
+                updateError.value = tr(
+                    "Install permission was not granted",
+                    "Разрешение на установку не выдано",
+                )
+            }
+        }
+    }
+
     fun startProxyWithVpnCheck() {
         val profile = configManager.getActiveProfile() ?: return
         if (profile.mode == "vpn") {
@@ -202,6 +248,300 @@ class MainActivity : ComponentActivity() {
             }
         }
         startProxy(this)
+    }
+
+    private fun prefs() = getSharedPreferences("vpnproxy", Context.MODE_PRIVATE)
+
+    private fun canInstallPackages(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()
+
+    private fun createUpdateChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(UPDATE_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    UPDATE_CHANNEL_ID,
+                    tr("App updates", "Обновления приложения"),
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = tr(
+                        "New version notifications",
+                        "Уведомления о новых версиях",
+                    )
+                }
+                nm.createNotificationChannel(channel)
+            }
+        }
+    }
+
+    private fun showUpdateNotification(info: UpdateInfo) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            UPDATE_NOTIFICATION_ID,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(this, UPDATE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(tr("Update available", "Доступно обновление"))
+            .setContentText("v${appVersion(this)} → v${info.version}")
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(pi)
+            .addAction(0, tr("Update", "Обновить"), pi)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(UPDATE_NOTIFICATION_ID, notification)
+    }
+
+    private fun checkForUpdate() {
+        if (!prefs().getBoolean("check_updates", true)) return
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val conn = URL("https://api.github.com/repos/victor-osipov-dev/short-polling-vpn/releases/latest")
+                    .openConnection() as HttpURLConnection
+                conn.connectTimeout = 8000
+                conn.readTimeout = 8000
+                conn.setRequestProperty("User-Agent", "vpn-client/${appVersion(this@MainActivity)}")
+                conn.setRequestProperty("Accept", "application/vnd.github+json")
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val json = JSONObject(body)
+                val tag = json.optString("tag_name").removePrefix("v")
+                if (tag.isEmpty() || !isNewerVersion(tag, appVersion(this@MainActivity))) return@launch
+                val releaseUrl = json.optString(
+                    "html_url",
+                    "https://github.com/victor-osipov-dev/short-polling-vpn/releases/latest",
+                )
+                var apkUrl: String? = null
+                val assets = json.optJSONArray("assets")
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val asset = assets.getJSONObject(i)
+                        val name = asset.optString("name")
+                        if (name.endsWith(".apk", ignoreCase = true)) {
+                            val candidate = asset.optString("browser_download_url")
+                            if (candidate.isNotBlank()) {
+                                apkUrl = candidate
+                                break
+                            }
+                        }
+                    }
+                }
+                val info = UpdateInfo(tag, apkUrl, releaseUrl)
+                withContext(Dispatchers.Main) {
+                    updateAvailable.value = info
+                    updateError.value = null
+                    showUpdateNotification(info)
+                    val p = prefs()
+                    if (p.getBoolean("auto_update", false) &&
+                        p.getString("auto_update_last_version", "") != info.version &&
+                        !info.apkUrl.isNullOrBlank()
+                    ) {
+                        p.edit().putString("auto_update_last_version", info.version).apply()
+                        if (canInstallPackages()) {
+                            startUpdateDownload(info)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Network may be unavailable — never block the UI for this.
+            }
+        }
+    }
+
+    fun onCheckUpdatesEnabled() {
+        checkForUpdate()
+    }
+
+    fun onAutoUpdateEnabled() {
+        val info = updateAvailable.value
+        if (info != null) {
+            ensureInstallPermissionAndDownload(info)
+        } else {
+            checkForUpdate()
+        }
+    }
+
+    private fun handleUpdateClick(info: UpdateInfo) {
+        updateError.value = null
+        if (!info.apkUrl.isNullOrBlank() && !prefs().getBoolean("auto_update", false)) {
+            autoUpdatePrompt.value = true
+        } else {
+            ensureInstallPermissionAndDownload(info)
+        }
+    }
+
+    private fun allowAutoUpdate() {
+        prefs().edit().putBoolean("auto_update", true).apply()
+        autoUpdatePrompt.value = false
+        val info = updateAvailable.value
+        if (info != null) ensureInstallPermissionAndDownload(info)
+    }
+
+    private fun ensureInstallPermissionAndDownload(info: UpdateInfo) {
+        if (info.apkUrl.isNullOrBlank()) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.releaseUrl)))
+            } catch (_: Exception) {
+            }
+            return
+        }
+        if (updateDownloading.value) return
+        if (!canInstallPackages()) {
+            pendingUpdateInfo = info
+            installPermissionPrompt.value = true
+            return
+        }
+        startUpdateDownload(info)
+    }
+
+    private fun allowInstallPermission() {
+        installPermissionPrompt.value = false
+        val info = pendingUpdateInfo ?: updateAvailable.value
+        if (info == null) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            pendingUpdateInfo = info
+            try {
+                installPermissionLauncher.launch(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName"),
+                    )
+                )
+            } catch (_: Exception) {
+                pendingUpdateInfo = null
+                updateError.value = tr(
+                    "Cannot open install permission settings",
+                    "Не удалось открыть настройки разрешения",
+                )
+            }
+        } else {
+            startUpdateDownload(info)
+        }
+    }
+
+    private fun startUpdateDownload(info: UpdateInfo) {
+        val url = info.apkUrl ?: return
+        if (updateDownloadStarted) return
+        updateDownloadStarted = true
+        updateError.value = null
+        updateProgress.value = 0
+        updateDownloading.value = true
+        CoroutineScope(Dispatchers.IO).launch {
+            var connection: HttpURLConnection? = null
+            try {
+                val dir = File(filesDir, "updates").apply { mkdirs() }
+                val tmp = File(dir, "update-${info.version}.apk.part")
+                val outFile = File(dir, "update-${info.version}.apk")
+                var current = URL(url)
+                var redirects = 0
+                while (true) {
+                    val c = current.openConnection() as HttpURLConnection
+                    c.connectTimeout = 15000
+                    c.readTimeout = 30000
+                    c.instanceFollowRedirects = false
+                    c.setRequestProperty("User-Agent", "ShortPollingVPN/${appVersion(this@MainActivity)}")
+                    c.setRequestProperty("Accept", "application/octet-stream")
+                    val code = c.responseCode
+                    if (code in 300..399 && code != 304) {
+                        val location = c.getHeaderField("Location")
+                        c.disconnect()
+                        if (location.isNullOrBlank() || ++redirects > 6) {
+                            throw IOException("HTTP $code")
+                        }
+                        current = URL(current, location)
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        c.disconnect()
+                        throw IOException("HTTP $code")
+                    }
+                    connection = c
+                    break
+                }
+                val conn = connection ?: throw IOException("Cannot open connection")
+                val total = conn.contentLengthLong
+                var downloaded = 0L
+                var lastPct = -1
+                var lastUi = 0L
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            output.write(buf, 0, n)
+                            downloaded += n
+                            val pct = if (total > 0) {
+                                ((downloaded * 100) / total).toInt().coerceIn(0, 100)
+                            } else -1
+                            val now = System.currentTimeMillis()
+                            if (pct != lastPct && (now - lastUi > 120 || pct == 100)) {
+                                lastPct = pct
+                                lastUi = now
+                                withContext(Dispatchers.Main) { updateProgress.value = pct }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+                connection = null
+                if (downloaded < 1024L) throw IOException("Empty APK")
+                if (outFile.exists()) outFile.delete()
+                if (!tmp.renameTo(outFile)) {
+                    tmp.copyTo(outFile, overwrite = true)
+                    tmp.delete()
+                }
+                withContext(Dispatchers.Main) {
+                    updateDownloadStarted = false
+                    updateDownloading.value = false
+                    updateProgress.value = 100
+                    installApk(outFile)
+                }
+            } catch (e: Exception) {
+                try { connection?.disconnect() } catch (_: Exception) {}
+                val message = e.message ?: e.javaClass.simpleName
+                withContext(Dispatchers.Main) {
+                    updateDownloadStarted = false
+                    updateDownloading.value = false
+                    updateProgress.value = -1
+                    updateError.value = message
+                }
+            }
+        }
+    }
+
+    private fun installApk(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                clipData = ClipData.newRawUri("apk", uri)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            updateError.value = tr(
+                "Cannot start installer: ${e.message ?: "error"}",
+                "Не удалось запустить установку: ${e.message ?: "ошибка"}",
+            )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val info = pendingUpdateInfo
+        if (info != null && canInstallPackages() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            pendingUpdateInfo = null
+            startUpdateDownload(info)
+        }
     }
 
     override fun attachBaseContext(newBase: Context) {
@@ -230,24 +570,8 @@ class MainActivity : ComponentActivity() {
         ContextCompat.registerReceiver(this, vpnConsentReceiver, IntentFilter("com.vpnproxy.REQUEST_VPN_CONSENT"),
             ContextCompat.RECEIVER_NOT_EXPORTED)
 
-        val prefs = getSharedPreferences("vpnproxy", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("check_updates", true)) {
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    val conn = URL("https://api.github.com/repos/victor-osipov-dev/short-polling-vpn/releases/latest")
-                        .openConnection() as HttpURLConnection
-                    conn.connectTimeout = 8000
-                    conn.readTimeout = 8000
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    val tag = JSONObject(body).optString("tag_name").removePrefix("v")
-                    if (tag.isNotEmpty() && isNewerVersion(tag, appVersion(this@MainActivity))) {
-                        withContext(Dispatchers.Main) { updateAvailable.value = tag }
-                    }
-                } catch (_: Exception) {
-                    // Network may be unavailable — never block the UI for this.
-                }
-            }
-        }
+        createUpdateChannel()
+        checkForUpdate()
 
         setContent {
             MaterialTheme(
@@ -265,8 +589,39 @@ class MainActivity : ComponentActivity() {
                     error = Color(0xFFF87171),
                 )
             ) {
-                MainScreen(configManager, logs, isRunning, urlStatus.value)
-                UpdateDialog(updateAvailable.value) { updateAvailable.value = null }
+                MainScreen(
+                    configManager,
+                    logs,
+                    isRunning,
+                    urlStatus.value,
+                    updateInfo = updateAvailable.value,
+                    updateDownloading = updateDownloading.value,
+                    updateProgress = updateProgress.value,
+                    updateError = updateError.value,
+                    onUpdateClick = { info -> handleUpdateClick(info) },
+                    onUpdateDismiss = {
+                        updateAvailable.value = null
+                        updateError.value = null
+                    },
+                )
+                if (autoUpdatePrompt.value) {
+                    AutoUpdateDialog(
+                        onAllow = { allowAutoUpdate() },
+                        onDismiss = {
+                            autoUpdatePrompt.value = false
+                            pendingUpdateInfo = null
+                        },
+                    )
+                }
+                if (installPermissionPrompt.value) {
+                    InstallPermissionDialog(
+                        onAllow = { allowInstallPermission() },
+                        onDismiss = {
+                            installPermissionPrompt.value = false
+                            pendingUpdateInfo = null
+                        },
+                    )
+                }
             }
         }
     }
@@ -287,6 +642,12 @@ fun MainScreen(
     logs: SnapshotStateList<LogEntry>,
     isRunning: MutableState<Boolean>,
     urlStatus: List<UrlRuntimeStatus>,
+    updateInfo: UpdateInfo? = null,
+    updateDownloading: Boolean = false,
+    updateProgress: Int = -1,
+    updateError: String? = null,
+    onUpdateClick: (UpdateInfo) -> Unit = {},
+    onUpdateDismiss: () -> Unit = {},
 ) {
     var showSettings by remember { mutableStateOf(false) }
     var settingsTab by remember { mutableIntStateOf(0) }
@@ -339,6 +700,12 @@ fun MainScreen(
             },
             onOpenSettings = { settingsTab = 0; showSettings = true },
             onManageProfiles = { settingsTab = 0; showSettings = true },
+            updateInfo = updateInfo,
+            updateDownloading = updateDownloading,
+            updateProgress = updateProgress,
+            updateError = updateError,
+            onUpdateClick = onUpdateClick,
+            onUpdateDismiss = onUpdateDismiss,
         )
     }
 }
@@ -356,6 +723,12 @@ fun HomeScreen(
     onSelectProfile: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onManageProfiles: () -> Unit,
+    updateInfo: UpdateInfo? = null,
+    updateDownloading: Boolean = false,
+    updateProgress: Int = -1,
+    updateError: String? = null,
+    onUpdateClick: (UpdateInfo) -> Unit = {},
+    onUpdateDismiss: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val active = profiles.firstOrNull { it.id == activeId } ?: profiles.firstOrNull()
@@ -440,6 +813,17 @@ fun HomeScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             HomeHeader(onOpenSettings)
+            if (updateInfo != null) {
+                Spacer(Modifier.height(12.dp))
+                UpdateBanner(
+                    info = updateInfo,
+                    downloading = updateDownloading,
+                    progress = updateProgress,
+                    error = updateError,
+                    onUpdate = { onUpdateClick(updateInfo) },
+                    onDismiss = onUpdateDismiss,
+                )
+            }
             Spacer(Modifier.height(18.dp))
             StatusPill(isRunning.value)
             Spacer(Modifier.height(8.dp))
@@ -615,9 +999,18 @@ private fun SubscriptionCard(
 
 @Composable
 private fun HomeHeader(onOpenSettings: () -> Unit) {
+    val context = LocalContext.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(tr("Internet", "Интернет"), color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("Internet", "Интернет"), color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "v${appVersion(context)}",
+                    color = Color.White.copy(alpha = 0.45f),
+                    fontSize = 12.sp
+                )
+            }
             Text(tr("Secure tunnel", "Защищённый туннель"),
                  color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp)
         }
@@ -979,45 +1372,143 @@ private fun serverHost(url: String): String = try {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun UpdateDialog(version: String?, onDismiss: () -> Unit) {
-    if (version == null) return
+private fun UpdateBanner(
+    info: UpdateInfo,
+    downloading: Boolean,
+    progress: Int,
+    error: String?,
+    onUpdate: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     val context = LocalContext.current
-    val prefs = context.getSharedPreferences("vpnproxy", Context.MODE_PRIVATE)
-    var checkUpdates by remember {
-        mutableStateOf(prefs.getBoolean("check_updates", true))
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(tr("Update available", "Доступно обновление")) },
-        text = {
-            Column {
-                Text("v${appVersion(context)} → v$version")
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = checkUpdates,
-                        onCheckedChange = {
-                            checkUpdates = it
-                            prefs.edit().putBoolean("check_updates", it).apply()
-                        }
-                    )
-                    Text(tr("Check for updates", "Проверять обновления"))
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF141A2E)),
+        border = BorderStroke(1.dp, Color(0xFF4DA3FF).copy(alpha = 0.45f)),
+    ) {
+        Column(
+            Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    tr("Update available", "Доступно обновление"),
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!downloading) {
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Text("✕", color = Color.White.copy(alpha = 0.5f))
+                    }
                 }
             }
+            Text(
+                "v${appVersion(context)} → v${info.version}",
+                color = Color(0xFF9CC9FF),
+                fontSize = 13.sp,
+            )
+            if (downloading) {
+                Text(
+                    if (progress in 0..100) {
+                        tr("Downloading update… $progress%", "Загрузка обновления… $progress%")
+                    } else {
+                        tr("Downloading update…", "Загрузка обновления…")
+                    },
+                    color = Color.White.copy(alpha = 0.7f),
+                    fontSize = 12.sp,
+                )
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color.White.copy(alpha = 0.1f))
+                ) {
+                    if (progress > 0) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(progress.coerceIn(0, 100) / 100f)
+                                .fillMaxHeight()
+                                .background(Color(0xFF4DA3FF))
+                        )
+                    }
+                }
+            } else {
+                if (!error.isNullOrBlank()) {
+                    Text(
+                        tr("Update error: $error", "Ошибка обновления: $error"),
+                        color = Color(0xFFFF8A80),
+                        fontSize = 12.sp,
+                    )
+                }
+                Button(
+                    onClick = onUpdate,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                ) {
+                    Text(
+                        tr("Update from GitHub", "Обновить с GitHub"),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoUpdateDialog(onAllow: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Enable auto-update?", "Разрешить автообновление?")) },
+        text = {
+            Text(
+                tr(
+                    "The app will download new versions from GitHub and prompt you to install them. " +
+                        "Android will ask you to allow installing apps from this source.",
+                    "Приложение будет скачивать новые версии с GitHub и предлагать их установить. " +
+                        "Android также попросит разрешить установку приложений из этого источника.",
+                )
+            )
         },
         confirmButton = {
-            TextButton(onClick = {
-                val intent = Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse("https://github.com/victor-osipov-dev/short-polling-vpn/releases/latest")
-                )
-                context.startActivity(intent)
-                onDismiss()
-            }) { Text(tr("Download", "Скачать")) }
+            TextButton(onClick = onAllow) { Text(tr("Allow", "Разрешить")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("OK") }
-        }
+            TextButton(onClick = onDismiss) { Text(tr("Not now", "Не сейчас")) }
+        },
+    )
+}
+
+@Composable
+private fun InstallPermissionDialog(onAllow: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Install permission", "Разрешение на установку")) },
+        text = {
+            Text(
+                tr(
+                    "Android requires permission to install apps from this source. Open settings, " +
+                        "enable \"Allow from this source\" and return to the app.",
+                    "Android требует разрешить установку приложений из этого источника. Откройте настройки, " +
+                        "включите «Разрешить установку из этого источника» и вернитесь в приложение.",
+                )
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onAllow) { Text(tr("Open settings", "Открыть настройки")) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(tr("Cancel", "Отмена")) }
+        },
     )
 }
 
@@ -1130,6 +1621,70 @@ fun LanguageRow() {
             onClick = { apply("ru") },
             label = { Text("Русский") }
         )
+    }
+}
+
+@Composable
+private fun UpdatesRow() {
+    val context = LocalContext.current
+    val prefs = context.getSharedPreferences("vpnproxy", Context.MODE_PRIVATE)
+    var checkUpdates by remember { mutableStateOf(prefs.getBoolean("check_updates", true)) }
+    var autoUpdate by remember { mutableStateOf(prefs.getBoolean("auto_update", false)) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    tr("Check for updates", "Проверять обновления"),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 14.sp,
+                )
+                Text(
+                    tr("GitHub releases", "Релизы на GitHub"),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                    fontSize = 11.sp,
+                )
+            }
+            Switch(
+                checked = checkUpdates,
+                onCheckedChange = {
+                    checkUpdates = it
+                    prefs.edit().putBoolean("check_updates", it).apply()
+                    if (it) (context as? MainActivity)?.onCheckUpdatesEnabled()
+                },
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    tr("Auto-update", "Автообновление"),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 14.sp,
+                )
+                Text(
+                    tr(
+                        "Download new versions and prompt to install",
+                        "Скачивать новые версии и предлагать установку",
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                    fontSize = 11.sp,
+                )
+            }
+            Switch(
+                checked = autoUpdate,
+                onCheckedChange = {
+                    autoUpdate = it
+                    val editor = prefs.edit().putBoolean("auto_update", it)
+                    if (it) editor.remove("auto_update_last_version")
+                    editor.apply()
+                    if (it) (context as? MainActivity)?.onAutoUpdateEnabled()
+                },
+            )
+        }
     }
 }
 
@@ -1720,6 +2275,8 @@ fun ProfilesTab(configManager: ConfigManager, installedApps: List<AppRule>) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         LanguageRow()
+        Divider()
+        UpdatesRow()
         Divider()
         Text(tr("Profiles", "Профили"), style = MaterialTheme.typography.titleMedium,
              color = MaterialTheme.colorScheme.onSurface)

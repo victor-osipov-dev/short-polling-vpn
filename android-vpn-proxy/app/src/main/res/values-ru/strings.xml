@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Интернет</string>
-    <string name="channel_name">Служба прокси</string>
-    <string name="channel_desc">Фоновая служба Интернет</string>
-    <string name="vpn_channel_name">Служба VPN</string>
-    <string name="vpn_channel_desc">Системный VPN-туннель (tun2socks)</string>
-    <string name="notification_running">Прокси запущен</string>
+    <string name="channel_name">Internet VPN</string>
+    <string name="channel_desc">Состояние подключения и трафик</string>
+    <string name="vpn_channel_name">Internet VPN</string>
+    <string name="vpn_channel_desc">Состояние подключения и трафик</string>
+    <string name="notification_running">VPN работает</string>
     <string name="start">Запустить</string>
     <string name="stop">Остановить</string>
     <string name="simple_config">Просто</string>

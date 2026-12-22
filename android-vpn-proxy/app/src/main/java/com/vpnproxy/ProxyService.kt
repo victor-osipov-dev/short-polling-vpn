@@ -22,7 +22,7 @@ class ProxyService : Service() {
 
     companion object {
         const val CHANNEL_ID = "proxy_channel"
-        const val NOTIFICATION_ID = 1
+        const val NOTIFICATION_ID = VpnNotify.NOTIFICATION_ID
         const val ACTION_START = "com.vpnproxy.START"
         const val ACTION_STOP = "com.vpnproxy.STOP"
         const val ACTION_STATE = "com.vpnproxy.STATE"
@@ -39,6 +39,9 @@ class ProxyService : Service() {
     private var statusThread: Thread? = null
     @Volatile
     private var pythonStarted = false
+    private var lastStatsTx = 0L
+    private var lastStatsRx = 0L
+    private var lastStatsAt = 0L
 
     private fun log(msg: String) {
         val intent = Intent("com.vpnproxy.LOG").apply {
@@ -50,7 +53,7 @@ class ProxyService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
+        VpnNotify.ensureChannel(this)
     }
 
     private fun broadcastState(running: Boolean) {
@@ -82,13 +85,24 @@ class ProxyService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun modeTitle(profile: VpnProfile?): String {
+        val mode = if (profile?.mode == "vpn") "VPN" else VpnNotify.text(this, "Прокси", "Proxy")
+        val name = profile?.name?.takeIf { it.isNotBlank() }
+        return if (name != null) "$mode · $name" else mode
+    }
+
     private fun startProxy() {
         if (pythonStarted) {
             log("Proxy already running")
             return
         }
 
-        val notification = buildNotification("Starting proxy...")
+        val profile = ConfigManager(this).getActiveProfile()
+        val notification = VpnNotify.build(
+            this,
+            modeTitle(profile),
+            VpnNotify.text(this, "Подключение…", "Connecting…"),
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -126,7 +140,7 @@ class ProxyService : Service() {
             }
         }, "python-proxy").also { it.start() }
 
-        updateNotification("Proxy running")
+        updateStatusNotification()
         broadcastState(true)
         startStatusPoller()
 
@@ -217,6 +231,7 @@ class ProxyService : Service() {
         statusThread = Thread({
             while (pythonStarted) {
                 broadcastUrlStatus()
+                updateStatusNotification()
                 try {
                     Thread.sleep(1500)
                 } catch (_: InterruptedException) {
@@ -252,39 +267,59 @@ class ProxyService : Service() {
         }
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply { description = getString(R.string.channel_desc) }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
+    private fun fetchEngineStats(): org.json.JSONObject? {
+        if (!pythonStarted || !Python.isStarted()) return null
+        return try {
+            val raw = Python.getInstance()
+                .getModule("proxy_engine")
+                .callAttr("get_stats")
+                ?.toString() ?: return null
+            if (raw.isBlank()) return null
+            org.json.JSONObject(raw)
+        } catch (_: Exception) {
+            null
         }
     }
 
-    private fun buildNotification(text: String): Notification {
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    private fun updateStatusNotification() {
+        val profile = ConfigManager(this).getActiveProfile()
+        val title = modeTitle(profile)
+        val stats = fetchEngineStats()
+        if (stats == null || !stats.has("tx")) {
+            VpnNotify.update(
+                this,
+                title,
+                VpnNotify.text(this, "Подключение…", "Connecting…"),
+            )
+            return
         }
-        val contentIntent = PendingIntent.getActivity(
-            this, 0, launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(text)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setLargeIcon(BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher))
-            .setContentIntent(contentIntent)
-            .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
-    }
-
-    private fun updateNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(text))
+        val tx = stats.optLong("tx", 0L)
+        val rx = stats.optLong("rx", 0L)
+        val sessions = stats.optInt("sessions", 0)
+        val uptime = stats.optLong("uptime", 0L)
+        val now = System.currentTimeMillis()
+        val dt = if (lastStatsAt > 0L) (now - lastStatsAt) / 1000.0 else 0.0
+        val txSpeed = if (dt > 0.2) ((tx - lastStatsTx).coerceAtLeast(0L) / dt).toLong() else 0L
+        val rxSpeed = if (dt > 0.2) ((rx - lastStatsRx).coerceAtLeast(0L) / dt).toLong() else 0L
+        lastStatsTx = tx
+        lastStatsRx = rx
+        lastStatsAt = now
+        val total = "↑ ${VpnNotify.formatBytes(tx)}  ↓ ${VpnNotify.formatBytes(rx)}"
+        val text = "$total  ·  ${VpnNotify.formatDuration(uptime)}"
+        val big = buildString {
+            append(VpnNotify.text(this@ProxyService, "Профиль", "Profile"))
+                .append(": ").append(profile?.name ?: "—").append('\n')
+            append(VpnNotify.text(this@ProxyService, "Трафик", "Traffic"))
+                .append(": ↑ ").append(VpnNotify.formatBytes(tx))
+                .append("  ↓ ").append(VpnNotify.formatBytes(rx)).append('\n')
+            append(VpnNotify.text(this@ProxyService, "Скорость", "Speed"))
+                .append(": ↑ ").append(VpnNotify.formatBytes(txSpeed)).append("/s")
+                .append("  ↓ ").append(VpnNotify.formatBytes(rxSpeed)).append("/s").append('\n')
+            append(VpnNotify.text(this@ProxyService, "Сессий", "Sessions"))
+                .append(": ").append(sessions).append("  ·  ")
+                .append(VpnNotify.text(this@ProxyService, "Время", "Uptime"))
+                .append(": ").append(VpnNotify.formatDuration(uptime))
+        }
+        VpnNotify.update(this, title, text, big)
     }
 }

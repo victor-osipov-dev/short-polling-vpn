@@ -19,11 +19,12 @@ import java.net.InetAddress
 class TunService : VpnService() {
 
     companion object {
-        const val CHANNEL_ID = "vpn_channel"
-        const val NOTIFICATION_ID = 2
+        const val CHANNEL_ID = VpnNotify.CHANNEL_ID
+        const val NOTIFICATION_ID = VpnNotify.NOTIFICATION_ID
         const val ACTION_START = "com.vpnproxy.TUN_START"
         const val ACTION_STOP = "com.vpnproxy.TUN_STOP"
         const val VPN_ADDR = "10.8.0.2"
+        const val VPN_DNS = "10.8.0.1"
         const val VPN_MTU = 1500
     }
 
@@ -169,7 +170,7 @@ class TunService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
+        VpnNotify.ensureChannel(this)
         handler = Handler(Looper.getMainLooper())
     }
 
@@ -200,14 +201,24 @@ class TunService : VpnService() {
             return
         }
 
-        val notification = buildNotification("Starting VPN...")
+        val notification = VpnNotify.build(
+            this,
+            "VPN · ${profile.name}",
+            VpnNotify.text(this, "Запуск VPN…", "Starting VPN…"),
+        )
         startForeground(NOTIFICATION_ID, notification)
 
         val excludedIpv4 = resolveExcludedIpv4(profile.config.vpnExclude)
         val builder = Builder().apply {
-            setSession("tun2socks")
+            setSession(getString(R.string.app_name))
             setMtu(VPN_MTU)
             addAddress(VPN_ADDR, 24)
+            // Без этого Android шлёт DNS в обход VPN (в DNS Wi-Fi/мобильной
+            // сети), и заблокированные провайдером домены не резолвятся.
+            // Запросы на VPN_DNS попадают в TUN, tun2socks передаёт их через
+            // SOCKS5 UDP ASSOCIATE, а proxy_engine шлёт FLAG_DNS на сервер —
+            // резолвинг идёт с exit-узла, как в десктопном клиенте.
+            addDnsServer(VPN_DNS)
             applyIpv4Routes(this, excludedIpv4)
             try {
                 addRoute("::", 0)
@@ -289,10 +300,14 @@ class TunService : VpnService() {
                 stopSelf()
             }
         }
-        log("VPN established on $VPN_ADDR, socks→127.0.0.1:${profile.config.socksBindPort}")
+        log("VPN established on $VPN_ADDR (dns $VPN_DNS), socks→127.0.0.1:${profile.config.socksBindPort}")
         tailRunning = true
         startLogTailer(logFile)
-        updateNotification("VPN running")
+        VpnNotify.update(
+            this,
+            "VPN · ${profile.name}",
+            VpnNotify.text(this, "VPN подключён", "VPN connected"),
+        )
     }
 
     private fun stopVpn() {
@@ -303,7 +318,11 @@ class TunService : VpnService() {
         } catch (_: Exception) {
         }
         vpnInterface = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (ProxyService.isProxyRunning) {
+            stopForeground(STOP_FOREGROUND_DETACH)
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
         stopSelf()
     }
 
@@ -363,30 +382,4 @@ class TunService : VpnService() {
         }.start()
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.vpn_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply { description = getString(R.string.vpn_channel_desc) }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildNotification(text: String): Notification {
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .build()
-    }
-
-    private fun updateNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(text))
-    }
 }

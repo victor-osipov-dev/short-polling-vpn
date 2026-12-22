@@ -55,6 +55,19 @@ fn rule_text_id(index: usize) -> egui::Id {
     text_id(&format!("rule-value-{index}"))
 }
 
+/// Centers a content column of at most [`CONTENT_WIDTH`] in the available width.
+fn centered_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let width = CONTENT_WIDTH.min(ui.available_width());
+    let side = ((ui.available_width() - width) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(side);
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            add(ui);
+        });
+    });
+}
+
 #[derive(Clone, Copy)]
 enum TextTarget {
     SubUrl,
@@ -529,7 +542,7 @@ impl App {
         }
     }
 
-    fn home(&mut self, ui: &mut egui::Ui) {
+    fn home_card(&mut self, ui: &mut egui::Ui) {
         let shared = self.shared.lock().clone();
         let running = shared.running;
         let busy = shared.busy;
@@ -696,13 +709,15 @@ impl App {
                         });
                 }
             });
+    }
 
-        ui.add_space(10.0);
+    fn home_body(&mut self, ui: &mut egui::Ui) {
+        let shared = self.shared.lock().clone();
+        let status = shared.status.clone();
         if let Some(status) = &status {
             self.stats(ui, status, &shared);
+            ui.add_space(10.0);
         }
-
-        ui.add_space(10.0);
         self.subscriptions(ui);
     }
 
@@ -2027,26 +2042,30 @@ impl eframe::App for App {
                     .fill(theme::BG)
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.page {
-                        Page::Home | Page::Settings => {
-                            let width = CONTENT_WIDTH.min(ui.available_width());
-                            let side = ((ui.available_width() - width) * 0.5).max(0.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(side);
-                                ui.vertical(|ui| {
-                                    ui.set_width(width);
-                                    match self.page {
-                                        Page::Home => self.home(ui),
-                                        _ => self.settings(ui),
-                                    }
-                                });
-                            });
-                        }
-                        Page::Logs => self.logs_page(ui),
-                    });
+            .show(ui, |ui| match self.page {
+                Page::Home => {
+                    // The connection panel stays pinned above the scrolling
+                    // stats/profiles area so it is always reachable.
+                    centered_column(ui, |ui| self.home_card(ui));
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            centered_column(ui, |ui| self.home_body(ui));
+                        });
+                }
+                Page::Settings => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            centered_column(ui, |ui| self.settings(ui));
+                        });
+                }
+                Page::Logs => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.logs_page(ui));
+                }
             });
 
         let update = self.shared.lock().update_available.clone();
