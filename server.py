@@ -310,6 +310,38 @@ async def socks5_open(proxy: str, host: str, port: int, timeout: float = 10):
         raise
 
 
+_relay_http_session: aiohttp.ClientSession | None = None
+
+
+def _relay_session() -> aiohttp.ClientSession:
+    """Одна общая keep-alive сессия для relay-запросов к соседним узлам."""
+    global _relay_http_session
+    if _relay_http_session is None or _relay_http_session.closed:
+        connector = aiohttp.TCPConnector(
+            limit=128,
+            limit_per_host=64,
+            keepalive_timeout=10,
+            enable_cleanup_closed=True,
+        )
+        _relay_http_session = aiohttp.ClientSession(connector=connector)
+    return _relay_http_session
+
+
+async def _close_relay_session() -> None:
+    global _relay_http_session
+    session = _relay_http_session
+    _relay_http_session = None
+    if session is not None and not session.closed:
+        await session.close()
+
+
+async def _reset_relay_session() -> None:
+    try:
+        await _close_relay_session()
+    except Exception:
+        pass
+
+
 async def relay_forward(app, request: web.Request, route: list[str],
                         next_id: str, body: bytes,
                         self_id: str = "") -> web.Response:
@@ -342,19 +374,33 @@ async def relay_forward(app, request: web.Request, route: list[str],
         app.get("relay_secret", ""), "POST", request.path_qs, route, ts, body
     )
     url = str(base).rstrip("/") + request.path_qs
-    timeout = aiohttp.ClientTimeout(total=45)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, data=body, headers=headers) as resp:
+    timeout = aiohttp.ClientTimeout(total=2.4, connect=1.5, sock_connect=1.5, sock_read=1.8)
+    last_exc = None
+    for attempt in range(4):
+        try:
+            session = _relay_session()
+            async with session.post(url, data=body, headers=headers, timeout=timeout) as resp:
                 payload = await resp.read()
+                ct = resp.headers.get("Content-Type", "")
+                logger.debug("relay ok %s: status=%s ct=%s len=%s", next_id, resp.status, ct, len(payload))
+                if resp.status != 200 or "octet-stream" not in ct.lower() or not payload:
+                    logger.debug(
+                        "relay to %s bad response: status=%s ct=%s len=%s path=%s route=%s",
+                        next_id, resp.status, ct, len(payload), request.path, route,
+                    )
                 out_headers = {}
                 for key in ("Content-Type", "Cache-Control", "X-Proto"):
                     if key in resp.headers:
                         out_headers[key] = resp.headers[key]
                 return web.Response(status=resp.status, body=payload, headers=out_headers)
-    except Exception as exc:
-        logger.warning("relay to %s failed: %s", next_id, exc)
-        return fake_response(request)
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 3:
+                await _reset_relay_session()
+                await asyncio.sleep(0.05 + 0.05 * attempt)
+                continue
+    logger.warning("relay to %s failed after 4 attempts: %s", next_id, last_exc)
+    return fake_response(request)
 
 
 async def subscription_proxy_handler(request: web.Request) -> web.Response:
@@ -1094,6 +1140,7 @@ def build_app(cfg: dict) -> web.Application:
         auth = app.get("user_auth")
         if auth:
             auth.close()
+        await _close_relay_session()
 
     app.on_startup.append(_start_background)
     app.on_cleanup.append(_stop_background)

@@ -84,11 +84,40 @@ def apply_subscription(cfg: dict, sub: dict) -> dict:
     return cfg
 
 
+def _ensure_split_routing(cfg: dict) -> dict:
+    """Восстанавливает split-routing из сохранённых в профиле полей.
+
+    Если подписку не удалось скачать (например, fimdi.ru заблокирован
+    напрямую), но в профиле уже есть routing/nodes/routes, движок всё равно
+    должен выбирать маршрут из профиля, а не разбрасывать сессии по всем URL.
+    """
+    if isinstance(cfg.get("split_routing"), dict) and cfg["split_routing"]:
+        return cfg
+    routing = cfg.get("routing") or {}
+    actions = {}
+    for category in ("ru", "non_ru", "private"):
+        value = routing.get(category)
+        if not value:
+            continue
+        if str(value).lower() == "direct":
+            actions[category] = {"direct": True}
+        else:
+            actions[category] = {"route": str(value)}
+    if actions or routing.get("enabled"):
+        cfg["split_routing"] = {
+            "enabled": bool(routing.get("enabled", False)),
+            "default": "non_ru",
+            "actions": actions,
+            "rules": {},
+        }
+    return cfg
+
+
 def load_and_apply(cfg: dict) -> dict:
     sub_cfg = cfg.get("subscription") or {}
     source = sub_cfg.get("url") or sub_cfg.get("file") or ""
     if not source:
-        return cfg
+        return _ensure_split_routing(cfg)
     try:
         sub = load_subscription(source)
         apply_subscription(cfg, sub)
@@ -96,4 +125,4 @@ def load_and_apply(cfg: dict) -> dict:
         # Подписка недоступна — работаем на локальных настройках.
         import logging
         logging.getLogger("vpn-subscription").warning("subscription load failed: %s", exc)
-    return cfg
+    return _ensure_split_routing(cfg)
