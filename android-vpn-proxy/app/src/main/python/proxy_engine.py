@@ -1056,6 +1056,21 @@ async def handle_socks_client(tunnel, reader, writer):
     if cmd == 0x03:
         await handle_udp_associate(tunnel, reader, writer, host, port)
         return
+    # Android Private DNS (opportunistic DoT) probes the VPN-provided DNS
+    # server on TCP/853. Our VPN DNS (10.8.0.1) is a virtual DNS handled via
+    # SOCKS5 UDP ASSOCIATE/FLAG_DNS; accepting TCP/853 and hanging in a
+    # remote connect makes Android wait for TLS and never fall back to
+    # plain UDP DNS. Reject it immediately so the resolver falls back to
+    # UDP/53, which goes through the tunnel correctly.
+    if port == 853 and host in ("10.8.0.1",):
+        logger.debug(f"socks: reject DoT probe to VPN DNS {host}:{port}")
+        try:
+            writer.write(bytes([SOCKS_VERSION, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+            await writer.drain()
+        except Exception:
+            pass
+        writer.close()
+        return
 
     route = ("tunnel", None, None)
     try:
