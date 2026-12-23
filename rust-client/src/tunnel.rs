@@ -347,11 +347,22 @@ impl Tunnel {
         drop(failures);
         drop(cooldowns);
         let cool = self.cooldowns.lock();
-        self.urls
+        let available: HashSet<String> = self
+            .urls
             .iter()
             .filter(|u| !cool.contains_key(*u))
             .cloned()
-            .collect()
+            .collect();
+        drop(cool);
+        if available.is_empty() && !self.urls.is_empty() {
+            // Если в карантине все включённые URL, не ждём cooldown:
+            // сбрасываем его и сразу пробуем адреса снова.
+            self.cooldowns.lock().clear();
+            self.failures.lock().clear();
+            tracing::warn!("all server URLs quarantined; resetting cooldowns");
+            return self.urls.iter().cloned().collect();
+        }
+        available
     }
 
     fn touch(&self) {
@@ -519,6 +530,11 @@ impl Tunnel {
             let cooldown = self.cooldowns.lock().get(&base).copied();
             if let Some(until) = cooldown {
                 if until > now {
+                    // Проверяем и при необходимости сбрасываем карантин,
+                    // если в нём оказались все включённые URL.
+                    if self.available_urls().contains(&base) {
+                        continue;
+                    }
                     self.fail_base_sessions(&base, "URL quarantined");
                     let wait = (until - now).min(Duration::from_secs(2));
                     tokio::time::sleep(wait.max(Duration::from_millis(50))).await;

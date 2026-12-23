@@ -490,7 +490,18 @@ class ClientTunnel:
 
     def _available_urls(self):
         now = time.time()
-        return [u for u in self.server_urls if self._url_cooldown_until.get(u, 0) <= now]
+        avail = [u for u in self.server_urls
+                 if self._url_cooldown_until.get(u, 0) <= now]
+        if not avail and self.server_urls:
+            # Не оставляем профиль без единого рабочего URL: если в
+            # карантине оказались все включённые адреса, сбрасываем карантин
+            # и сразу пробуем их снова (disabled_urls при этом не трогаем).
+            logger.warning("all server URLs quarantined; resetting cooldowns")
+            self._url_cooldown_until.clear()
+            self._url_failures.clear()
+            self.log("all server URLs are quarantined: cooldowns reset")
+            return list(self.server_urls)
+        return avail
 
     def _mark_success(self, url):
         fails = self._url_failures.get(url, 0)

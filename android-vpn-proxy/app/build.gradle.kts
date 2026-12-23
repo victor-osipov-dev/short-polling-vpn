@@ -12,8 +12,8 @@ android {
         applicationId = "com.vpnproxy"
         minSdk = 24
         targetSdk = 33
-        versionCode = 10
-        versionName = "1.1.8"
+        versionCode = 11
+        versionName = "1.1.9"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
