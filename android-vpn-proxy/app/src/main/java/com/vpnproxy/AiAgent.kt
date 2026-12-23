@@ -199,7 +199,7 @@ class AiAgent(
                 messages.put(JSONObject().apply {
                     put("role", "tool")
                     put("tool_call_id", id)
-                    put("content", result.take(32000))
+                    put("content", result.take(60000))
                 })
             }
         }
@@ -218,7 +218,13 @@ class AiAgent(
 Правила:
 1. Не выдумывай факты: для анализа состояния сначала вызывай get_status, get_config, get_logs, run_diagnostics.
 2. Изменения настроек, перезапуск VPN и отправка отчётов выполняются только через инструменты. Пользователь подтверждает каждое такое действие в диалоге; если он отказался — не повторяй без просьбы.
-3. Диагностика: отличай блокировки DNS, TCP, TLS, HTTP, неверный маршрут и проблемы самого клиента. Сравнивай direct и tunnel.
+3. Диагностика: отличай блокировки DNS, TCP, TLS, HTTP, неверный маршрут и проблемы самого клиента. Сравнивай direct (физическая сеть) и tunnel (локальный VPN-прокси). Всегда вызывай run_diagnostics с deep=true (по умолчанию включено).
+3a. Глубокая диагностика (поле deep в ответе run_diagnostics):
+   - DNS: сравнивай system, UDP/53 (1.1.1.1, 8.8.8.8, 77.88.8.8), TCP/53, DoH direct и DoH tunnel. verdict: spoofed_or_different_ips/different_ips — прямые ответы отличаются от DoH-эталона (возможна подмена или фильтрация; учитывай CDN и разные IP); sinkhole_private_ip — подмена на приватный/служебный IP; blocked_or_nxdomain — NXDOMAIN/REFUSED/ошибка; dns_udp_timeout — UDP/53 не отвечает; udp53_blocked_tcp53_ok — UDP DNS режется, TCP/53 жив; doh_direct_blocked_tunnel_ok — DoH недоступен напрямую, но работает через VPN; baseline_weak — нет надёжного эталона, выводы осторожные.
+   - SNI: на один IP отправляются TLS ClientHello с реальным SNI, google.com, example.com и без SNI. Если реальный SNI даёт timeout/reset, а подменные SNI и <none> работают — это SNI-зависимая блокировка/DPI. reset — TCP RST-инъекция; tls_error — сервер/посредник ответил TLS-алертом (путь жив, но handshake отклонён), не путать с молчаливым обрывом.
+   - freeze (обрыв на 16 КБ и шейпинг): verdict complete — данные получены полностью; stalled_after_NKB_near_16KB / timeout_after_NKB / reset_after_NKB — соединение зависло или сброшено после N КБ. Обрыв около 16 КБ (16384 байта), 32 КБ или после стартовых пакетов при успешном TLS handshake — типичный признак DPI-обрыва/шейпинга; сравнивай direct и tunnel.
+   - QUIC/UDP 443: state ok_version_negotiation/ok_udp_reply — UDP/443 проходит; timeout/refused/reset — QUIC блокируется. Блокировка QUIC при рабочем TCP/TLS — типичная фильтрация UDP 443.
+   - Сводка: если direct сломан, а tunnel работает — VPN исправен, проблема в сети/DPI. Если ломается и tunnel — смотри профиль, сервер, маршрут или DNS внутри VPN. Не преувеличивай: ссылайся на конкретные поля и байты.
 4. Отчёты: по умолчанию на русском языке. Для публикации вызывай publish_report; если пользователь не указал место, используй destination="auto" (сначала наш сервер, при недоступности — GitHub).
 5. Никогда не раскрывай и не запрашивай в чате API-ключи, PSK, user secret, токены и пароли. В отчётах они должны быть отредактированы.
 6. Не выполняй действий вне настроек этого VPN-приложения. Будь кратким и конкретным.
@@ -534,11 +540,48 @@ class AiAgent(
             if (u.isNotBlank()) pollUrls.put(u)
         }
         payload.put("poll_urls", pollUrls)
-        onProgress("Сетевая диагностика…")
+        val deep = args.optBoolean("deep", true)
+        payload.put("deep", deep)
+        if (deep) {
+            fun putStringArray(key: String, max: Int) {
+                val arr = args.optJSONArray(key) ?: return
+                val out = JSONArray()
+                for (i in 0 until minOf(arr.length(), max)) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotBlank()) out.put(s)
+                }
+                if (out.length() > 0) payload.put(key, out)
+            }
+            putStringArray("dns_domains", 6)
+            putStringArray("sni_hosts", 3)
+            putStringArray("quic_hosts", 3)
+            val freeze = args.optJSONArray("freeze_targets")
+            if (freeze != null && freeze.length() > 0) {
+                val out = JSONArray()
+                for (i in 0 until minOf(freeze.length(), 4)) {
+                    val v = freeze.opt(i)
+                    when (v) {
+                        is JSONObject -> {
+                            val host = v.optString("host", "").trim()
+                            if (host.isNotBlank()) {
+                                out.put(JSONObject().apply {
+                                    put("host", host)
+                                    put("port", v.optInt("port", 443).coerceIn(1, 65535))
+                                    put("path", v.optString("path", "/"))
+                                })
+                            }
+                        }
+                        is String -> if (v.isNotBlank()) out.put(v.trim())
+                    }
+                }
+                if (out.length() > 0) payload.put("freeze_targets", out)
+            }
+        }
+        onProgress(if (deep) "Глубокая сетевая диагностика (DNS, SNI, обрыв TLS, QUIC)…" else "Сетевая диагностика…")
         val raw = withContext(Dispatchers.IO) {
             ensurePython().getModule("ai_diag").callAttr("run", payload.toString()).toString()
         }
-        return raw.take(30000)
+        return raw.take(56000)
     }
 
     private fun resolveProfileArg(args: JSONObject): VpnProfile? {
@@ -890,7 +933,7 @@ class AiAgent(
                     put("filter", JSONObject().put("type", "string").put("description", "Подстрока фильтра"))
                     put("errors_only", JSONObject().put("type", "boolean").put("description", "Только ошибки/таймауты/карантин"))
                 }))
-                put(fn("run_diagnostics", "Сетевые проверки с устройства: DNS, TCP, TLS и HTTP напрямую (direct) и через локальный VPN-прокси (tunnel). Возвращает JSON с задержками и кодами.", JSONObject().apply {
+                put(fn("run_diagnostics", "Сетевые проверки с устройства: DNS, TCP, TLS и HTTP напрямую (direct) и через локальный VPN-прокси (tunnel), плюс глубокая диагностика DPI: сравнение DNS с DoH (подмена), SNI-зависимость и RST, обрыв/зависание передачи около 16/32 КБ, блокировка QUIC/UDP 443. Возвращает JSON с задержками, байтами и verdict.", JSONObject().apply {
                     put("targets", JSONObject().apply {
                         put("type", "array")
                         put("description", "Список целей: строки host:port или объекты {host, port, tls, path}. По умолчанию проверяются api.telegram.org, www.google.com, api.ipify.org, cloudflare.com.")
@@ -898,6 +941,27 @@ class AiAgent(
                     })
                     put("include_tunnel", JSONObject().put("type", "boolean").put("description", "Проверять через локальный SOCKS VPN, если VPN запущен"))
                     put("timeout", JSONObject().put("type", "number").put("description", "Таймаут одной операции, сек (1.5..8)"))
+                    put("deep", JSONObject().put("type", "boolean").put("description", "Глубокая диагностика (по умолчанию true): DNS-подмена, SNI/RST, обрыв на 16 КБ, QUIC"))
+                    put("dns_domains", JSONObject().apply {
+                        put("type", "array")
+                        put("description", "Домены для сравнения DNS (до 6). По умолчанию api.telegram.org, rutracker.org, youtube.com, www.google.com")
+                        put("items", JSONObject().put("type", "string"))
+                    })
+                    put("freeze_targets", JSONObject().apply {
+                        put("type", "array")
+                        put("description", "Цели для теста обрыва передачи (до 4): 'host:port/path' или {host,port,path}. По умолчанию speed.cloudflare.com, ash-speed.hetzner.com, proof.ovh.net, www.google.com")
+                        put("items", JSONObject().put("type", "string"))
+                    })
+                    put("sni_hosts", JSONObject().apply {
+                        put("type", "array")
+                        put("description", "Хосты для SNI/RST-теста (до 3). По умолчанию example.com, ash-speed.hetzner.com, proof.ovh.net")
+                        put("items", JSONObject().put("type", "string"))
+                    })
+                    put("quic_hosts", JSONObject().apply {
+                        put("type", "array")
+                        put("description", "Хосты для проверки QUIC/UDP 443 (до 3). По умолчанию www.google.com, cloudflare.com, youtube.com")
+                        put("items", JSONObject().put("type", "string"))
+                    })
                 }))
                 put(fn("select_profile", "Переключить активный VPN-профиль (требует подтверждения пользователя).", JSONObject().apply {
                     put("profile", JSONObject().put("type", "string").put("description", "ID или точное имя профиля"))

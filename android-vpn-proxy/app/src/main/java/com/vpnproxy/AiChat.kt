@@ -240,8 +240,8 @@ fun AiChatTab(
                 item {
                     Text(
                         aiTr(
-                            "Ask AI to analyze network/VPN state, run diagnostics, change settings (with confirmation) or prepare a report for our server/GitHub.\n\nExamples:\n• Проверь, почему не работает VPN\n• Проанализируй логи и сеть\n• Сделай отчёт и отправь на сервер",
-                            "Попроси ИИ проанализировать сеть/VPN, запустить диагностику, изменить настройки (с подтверждением) или подготовить отчёт для нашего сервера/GitHub.\n\nПримеры:\n• Проверь, почему не работает VPN\n• Проанализируй логи и сеть\n• Сделай отчёт и отправь на сервер"
+                            "Ask AI to analyze network/VPN state, run diagnostics, change settings (with confirmation) or prepare a report for our server/GitHub.\n\nExamples:\n• Проверь, почему не работает VPN\n• Глубокая проверка: DPI, обрыв TLS на 16 КБ, DNS-подмена, QUIC\n• Проанализируй логи и сеть\n• Сделай отчёт и отправь на сервер",
+                            "Попроси ИИ проанализировать сеть/VPN, запустить диагностику, изменить настройки (с подтверждением) или подготовить отчёт для нашего сервера/GitHub.\n\nПримеры:\n• Проверь, почему не работает VPN\n• Глубокая проверка: DPI, обрыв TLS на 16 КБ, DNS-подмена, QUIC\n• Проанализируй логи и сеть\n• Сделай отчёт и отправь на сервер"
                         ),
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),

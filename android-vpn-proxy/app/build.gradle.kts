@@ -12,8 +12,8 @@ android {
         applicationId = "com.vpnproxy"
         minSdk = 24
         targetSdk = 33
-        versionCode = 14
-        versionName = "1.1.12"
+        versionCode = 15
+        versionName = "1.1.13"
 
         val aiFallback = (project.findProperty("spvpnAiFallbackKey") as String?)
             ?: System.getenv("SPVPN_AI_FALLBACK_KEY") ?: ""
