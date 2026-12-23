@@ -298,6 +298,31 @@ class ConfigManager(private val context: Context) {
     private val profilesFile = File(context.filesDir, "profiles.json")
     private val prefs = context.getSharedPreferences("vpnproxy", Context.MODE_PRIVATE)
 
+    fun saveAiSubscription(ai: JSONObject?) {
+        prefs.edit().putString("ai_subscription", ai?.toString() ?: "").apply()
+    }
+
+    fun loadAiSubscription(): JSONObject? {
+        val raw = prefs.getString("ai_subscription", "") ?: ""
+        if (raw.isBlank()) return null
+        return try { JSONObject(raw) } catch (_: Exception) { null }
+    }
+
+    fun loadAiSubscriptionRaw(): String = prefs.getString("ai_subscription", "") ?: ""
+
+    fun getGithubPat(): String = prefs.getString("ai_github_pat", "") ?: ""
+
+    fun saveGithubPat(value: String) {
+        prefs.edit().putString("ai_github_pat", value.trim()).apply()
+    }
+
+    fun getGithubRepo(): String =
+        (prefs.getString("ai_github_repo", "") ?: "").ifBlank { "victor-osipov-dev/short-polling-vpn" }
+
+    fun saveGithubRepo(value: String) {
+        prefs.edit().putString("ai_github_repo", value.trim()).apply()
+    }
+
     // ── Profiles ──────────────────────────────────────────────────────
 
     fun ensureProfiles(): List<VpnProfile> {
@@ -498,6 +523,7 @@ class ConfigManager(private val context: Context) {
      */
     fun importSubscription(sub: JSONObject, sourceUrl: String = "",
                            select: Boolean = true): VpnProfile {
+        saveAiSubscription(sub.optJSONObject("ai"))
         val user = sub.optJSONObject("user") ?: JSONObject()
         val uuid = user.optString("uuid", "")
         val secret = user.optString("secret", "")

@@ -430,6 +430,37 @@ async def subscription_proxy_handler(request: web.Request) -> web.Response:
         return fake_response(request)
 
 
+async def ai_report_proxy_handler(request: web.Request) -> web.Response:
+    """Accept an AI report from an Android client and store it via admin panel."""
+    base = request.app.get("admin_service_url")
+    if not base:
+        return web.json_response({"ok": False, "error": "report service unavailable"}, status=503)
+    try:
+        body = await request.read()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad body"}, status=400)
+    if not body or len(body) > 1_000_000:
+        return web.json_response({"ok": False, "error": "empty or too large"}, status=400)
+    headers = {}
+    for key in ("X-AI-Token", "Content-Type", "User-Agent"):
+        if key in request.headers:
+            headers[key] = request.headers[key]
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(f"{base}/ai/report", data=body, headers=headers) as resp:
+                payload = await resp.read()
+                return web.Response(
+                    status=resp.status,
+                    body=payload,
+                    content_type=resp.content_type or "application/json",
+                    headers={"Cache-Control": "no-store"},
+                )
+    except Exception as exc:
+        logger.warning("ai report proxy failed: %s", exc)
+        return web.json_response({"ok": False, "error": "report service unavailable"}, status=503)
+
+
 async def replication_proxy_handler(request: web.Request) -> web.Response:
     """Проксирует /replicate/ops в admin-панель на localhost.
 
@@ -1212,6 +1243,7 @@ def build_app(cfg: dict) -> web.Application:
         app.router.add_route("GET", "/rules/{name}", rules_proxy_handler)
         app.router.add_route("GET", "/replicate/ops", replication_proxy_handler)
         app.router.add_route("POST", "/replicate/ops", replication_proxy_handler)
+    app.router.add_route("POST", "/ai/report", ai_report_proxy_handler)
     # Клиент генерирует случайное "CDN-образное" продолжение пути поверх poll_path.
     # Принимаем любой путь как poll-хендлер (наиболее специфичные маршруты выше
     # имеют приоритет, этот catch-all ловит всё остальное).

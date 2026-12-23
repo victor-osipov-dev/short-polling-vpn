@@ -241,6 +241,28 @@ CREATE TABLE IF NOT EXISTS audit_log (
     target TEXT NOT NULL DEFAULT '',
     details TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS user_ai (
+    user_uuid TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    api_key TEXT NOT NULL DEFAULT '',
+    base_url TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    report_url TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_uuid TEXT NOT NULL DEFAULT '',
+    token TEXT NOT NULL DEFAULT '',
+    ts INTEGER NOT NULL,
+    language TEXT NOT NULL DEFAULT 'ru',
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    meta TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -833,6 +855,9 @@ class Store:
                 "DELETE FROM users WHERE uuid=? AND deleted=0", (user_uuid,)
             )
             self.conn.execute(
+                "DELETE FROM user_ai WHERE user_uuid=?", (user_uuid,)
+            )
+            self.conn.execute(
                 "INSERT OR REPLACE INTO tombstones(uuid,deleted_at) VALUES(?,?)",
                 (user_uuid, now_ms()),
             )
@@ -842,6 +867,71 @@ class Store:
             self._log_op("user", user_uuid, "delete", {})
             self.audit(actor, "delete_user", user_uuid)
         return deleted
+
+    # AI subscription per user (local admin DB, not cluster-replicated)
+
+    def get_user_ai(self, user_uuid: str) -> Optional[dict]:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT * FROM user_ai WHERE user_uuid=?", (user_uuid,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_user_ai(self, user_uuid: str, enabled: bool, api_key: Optional[str] = None,
+                    base_url: str = "", model: str = "", report_url: str = "",
+                    actor: str = "admin") -> dict:
+        if self.get_user(user_uuid) is None:
+            raise ValueError("unknown user")
+        existing = self.get_user_ai(user_uuid) or {}
+        key = existing.get("api_key", "") if api_key is None else str(api_key).strip()
+        ts = now_ms()
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO user_ai(user_uuid,enabled,api_key,base_url,model,report_url,"
+                "updated_at,updated_by) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_uuid) DO UPDATE SET enabled=excluded.enabled,"
+                "api_key=excluded.api_key,base_url=excluded.base_url,model=excluded.model,"
+                "report_url=excluded.report_url,updated_at=excluded.updated_at,"
+                "updated_by=excluded.updated_by",
+                (user_uuid, 1 if enabled else 0, key, str(base_url or "").strip(),
+                 str(model or "").strip(), str(report_url or "").strip(), ts, self.node_id),
+            )
+            self.conn.commit()
+        self.audit(actor, "update_user_ai", user_uuid,
+                   f"enabled={bool(enabled)} key_set={bool(key)}")
+        return self.get_user_ai(user_uuid) or {}
+
+    def add_ai_report(self, token: str, title: str, body: str,
+                      language: str = "ru", meta: str = "") -> tuple[int, str]:
+        token = str(token or "").strip()
+        user = self.get_user_by_token(token) if token else None
+        if user is None or not user.enabled:
+            raise ValueError("invalid report token")
+        title = str(title or "").strip()[:300] or "AI network report"
+        body = str(body or "").strip()[:80000]
+        language = "en" if str(language or "").lower().startswith("en") else "ru"
+        meta = str(meta or "")[:2000]
+        ts = now_ms()
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO ai_reports(user_uuid,token,ts,language,title,body,meta) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (user.uuid, token, ts, language, title, body, meta),
+            )
+            self.conn.commit()
+            report_id = int(cur.lastrowid)
+        self.audit("ai", "ai_report", user.uuid,
+                   f"id={report_id} lang={language} title={title[:80]}")
+        return report_id, user.uuid
+
+    def list_ai_reports(self, limit: int = 100) -> list[dict]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT r.*, COALESCE(u.name, '') AS user_name FROM ai_reports r "
+                "LEFT JOIN users u ON u.uuid=r.user_uuid ORDER BY r.id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # ── devices ──────────────────────────────────────────────────────
 

@@ -334,6 +334,24 @@ class Panel:
             "client_profiles": visible_profiles,
             "split_routing": split,
         }
+        ai_cfg = self.store.get_user_ai(user.uuid)
+        if ai_cfg is not None:
+            if ai_cfg.get("enabled"):
+                ai_reports = {
+                    "token": token or "",
+                    "language": "ru",
+                }
+                if ai_cfg.get("report_url"):
+                    ai_reports["url"] = ai_cfg["report_url"]
+                payload["ai"] = {
+                    "enabled": True,
+                    "api_key": ai_cfg.get("api_key", ""),
+                    "base_url": ai_cfg.get("base_url", "") or "https://opencode.ai/inference/go/openai/v1",
+                    "model": ai_cfg.get("model", "") or "deepseek-v4.1-flash",
+                    "reports": ai_reports,
+                }
+            else:
+                payload["ai"] = {"enabled": False}
         return payload
 
     def sub_url(self, user: User) -> str:
@@ -510,6 +528,7 @@ class Handler(BaseHTTPRequestHandler):
                 '<a href="/profiles">Профили</a>'
                 '<a href="/routes">Маршруты</a>'
                 '<a href="/nodes">Узлы</a>'
+                '<a href="/ai-reports">AI-отчёты</a>'
                 '<a href="/audit">Аудит</a>'
                 '<a href="/logout">Выйти</a>')
 
@@ -559,6 +578,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.profile_edit_page(sess, m.group(1))
             if path == "/audit":
                 return self.audit_page(sess)
+            if path == "/ai-reports":
+                return self.ai_reports_page(sess)
             m = re.fullmatch(r"/users/([0-9a-fA-F-]{36})", path)
             if m:
                 return self.user_page(sess, m.group(1))
@@ -586,6 +607,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.do_login()
             if path in ("/replicate/ops", "/api/ops"):
                 return self.replication_post(parsed)
+            if path == "/ai/report":
+                return self.ai_report_ingest()
             auth = self.require()
             if not auth:
                 return
@@ -610,6 +633,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/users/([0-9a-fA-F-]{36})/(enable|disable|delete|rotate|revoke-sub)", path)
             if m:
                 return self.user_action(m.group(1), m.group(2), sess)
+            m = re.fullmatch(r"/users/([0-9a-fA-F-]{36})/ai", path)
+            if m:
+                return self.user_ai_save(m.group(1), form, sess)
             m = re.fullmatch(r"/users/([0-9a-fA-F-]{36})/devices/([0-9a-fA-F-]{36})/revoke", path)
             if m:
                 self.panel.store.revoke_device(m.group(1), m.group(2), self.panel.username)
@@ -722,6 +748,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_html(page("404", "<p>Пользователь не найден</p>",
                                         self.nav(sess)), 404)
         devices = self.panel.store.list_devices(user_uuid)
+        ai_cfg = self.panel.store.get_user_ai(user.uuid) or {}
         sub_url = self.panel.sub_url(user)
         qr_json_payload = json.dumps(self.panel.subscription_payload(user),
                                      ensure_ascii=False, separators=(",", ":"))
@@ -737,6 +764,24 @@ class Handler(BaseHTTPRequestHandler):
             f"<button class='danger' type='submit'>Отозвать</button></form></td></tr>"
             for d in devices
         ) or "<tr><td colspan='5' class='muted'>Устройства появятся после первого подключения</td></tr>"
+        ai_card = f"""
+<div class="card">
+<h2 style="margin-top:0">AI-подписка для клиента</h2>
+<p class="muted">Если включено, ключ/модель приходят в JSON подписки клиента (top-level "ai"). Поле ключа пустое — сохранить текущий ключ.</p>
+<form method="post" action="/users/{esc(user.uuid)}/ai">
+<input type="hidden" name="csrf" value="{esc(sess['csrf'])}">
+<label><input type="checkbox" name="ai_enabled" value="1" {'checked' if ai_cfg.get('enabled') else ''}> Включить AI-чат</label>
+<label>API-ключ OpenCode Go (oc_sk_...)</label>
+<input name="ai_api_key" type="password" autocomplete="new-password" placeholder="{'ключ уже задан — пусто = не менять' if ai_cfg.get('api_key') else 'oc_sk_...'}">
+<label>Base URL</label><input name="ai_base_url" value="{esc(ai_cfg.get('base_url') or 'https://opencode.ai/inference/go/openai/v1')}">
+<label>Модель</label><input name="ai_model" value="{esc(ai_cfg.get('model') or 'deepseek-v4.1-flash')}">
+<label>URL приёма отчётов (необязательно)</label><input name="ai_report_url" value="{esc(ai_cfg.get('report_url') or '')}" placeholder="https://data.fimdi.ru:8443/ai/report">
+<label><input type="checkbox" name="ai_clear_key" value="1"> Очистить сохранённый ключ</label>
+<div style="margin-top:12px"><button type="submit">Сохранить AI</button></div>
+</form>
+<p class="muted">Отчёты клиентов: <a href="/ai-reports">AI-отчёты</a></p>
+</div>
+"""
         body = f"""
 <div class="card">
 <div class="row"><div style="flex:1"><h2 style="margin:0">{esc(user.name)}</h2>
@@ -767,6 +812,8 @@ QR JSON ({qr_json_size} байт) {'' if qr_json_fits else 'слишком ве�
 {'помещается в один QR.' if qr_json_fits else 'используйте ссылку или скачайте JSON-файл.'}</p>
 <p class="muted">Ссылка-подписка является секретом. При отзыве она перестаёт работать.</p>
 </div>
+
+{ai_card}
 
 <div class="card">
 <h2 style="margin-top:0">Действия</h2>
@@ -811,6 +858,69 @@ QR JSON ({qr_json_size} байт) {'' if qr_json_fits else 'слишком ве�
             store.revoke_subscription(user_uuid)
             return self.redirect(f"/users/{user_uuid}")
         return self.redirect("/users")
+
+    def user_ai_save(self, user_uuid: str, form: dict, sess: dict):
+        user = self.panel.store.get_user(user_uuid)
+        if not user:
+            return self.send_html(page("404", "<p>Пользователь не найден</p>",
+                                        self.nav(sess)), 404)
+        key_raw = (form.get("ai_api_key") or "").strip()
+        if form.get("ai_clear_key") == "1":
+            api_key = ""
+        elif key_raw:
+            api_key = key_raw
+        else:
+            api_key = None  # keep existing
+        self.panel.store.set_user_ai(
+            user_uuid,
+            enabled=(form.get("ai_enabled") == "1"),
+            api_key=api_key,
+            base_url=(form.get("ai_base_url") or "").strip(),
+            model=(form.get("ai_model") or "").strip(),
+            report_url=(form.get("ai_report_url") or "").strip(),
+            actor=self.panel.username,
+        )
+        return self.redirect(f"/users/{user_uuid}")
+
+    def ai_reports_page(self, sess: dict):
+        reports = self.panel.store.list_ai_reports(100)
+        rows = []
+        for r in reports:
+            rows.append(
+                f"<tr><td>#{int(r['id'])}</td><td>{fmt_ts(r['ts'])}</td>"
+                f"<td>{esc(r.get('user_name') or r.get('user_uuid') or '')}</td>"
+                f"<td>{esc(r.get('language') or 'ru')}</td>"
+                f"<td>{esc(r.get('title') or '')}</td></tr>"
+            )
+        body = f"""
+<div class="card">
+<h2 style="margin-top:0">AI-отчёты ({len(reports)})</h2>
+<table><tr><th>#</th><th>Время</th><th>Клиент</th><th>Язык</th><th>Заголовок</th></tr>
+{''.join(rows) or '<tr><td colspan="5" class="muted">Отчётов пока нет</td></tr>'}
+</table>
+</div>
+""" + "".join(
+            f"""<div class="card"><h3>#{int(r['id'])} · {esc(r.get('title') or '')}</h3>
+<div class="muted">{fmt_ts(r['ts'])} · {esc(r.get('user_name') or r.get('user_uuid') or '')} · {esc(r.get('language') or 'ru')}</div>
+<pre style="white-space:pre-wrap;word-break:break-word">{esc(r.get('body') or '')}</pre></div>"""
+            for r in reports
+        )
+        self.send_html(page("AI-отчёты", body, self.nav(sess)))
+
+    def ai_report_ingest(self):
+        form = self.read_form()
+        token = (self.headers.get("X-AI-Token") or form.get("token") or "").strip()
+        try:
+            report_id, user_uuid = self.panel.store.add_ai_report(
+                token,
+                form.get("title", ""),
+                form.get("body", ""),
+                form.get("language", "ru"),
+                form.get("meta", ""),
+            )
+        except ValueError as exc:
+            return self.send_json({"ok": False, "error": str(exc)}, 401)
+        return self.send_json({"ok": True, "id": report_id})
 
     def route_issues_html(self, issues: list[dict]) -> str:
         errors = [i for i in (issues or []) if i.get("level") == "error"]

@@ -63,6 +63,8 @@ def apply_subscription(cfg: dict, sub: dict) -> dict:
         cfg["split_routing"] = sub["split_routing"]
     if sub.get("subscription"):
         cfg["subscription"] = sub["subscription"]
+    if sub.get("ai"):
+        cfg["ai"] = sub["ai"]
 
     # Локальные переопределения маршрутов из UI (routing):
     # enabled, ru, non_ru, private -> "direct" или имя маршрута.

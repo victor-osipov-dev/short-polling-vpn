@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Интернет — соединение для Windows и Android</title>
-<meta name="description" content="Интернет (Internet) 1.1.10 для Windows и 1.1.11 для Android: нативный Rust-клиент, подписки, профили, тест соединения, DNS-over-HTTPS, правила маршрутизации, системный прокси и VPN/TUN. Скачать APK и EXE.">
+<meta name="description" content="Интернет (Internet) 1.1.10 для Windows и 1.1.12 для Android: нативный Rust-клиент, подписки, профили, тест соединения, DNS-over-HTTPS, правила маршрутизации, системный прокси и VPN/TUN. Скачать APK и EXE.">
 <style>
   :root{
     --bg:#0b0f17; --card:#141a26; --card2:#1b2333; --text:#e8eefc; --muted:#93a1bd;
@@ -78,21 +78,21 @@
   <header>
     <div class="logo">🛡️</div>
     <h1>Интернет</h1>
-    <p class="sub">Интернет соединение: нативный Rust-клиент <b>1.1.10 для Windows</b> и Android-приложение <b>1.1.11</b>. На Android DNS снова идёт на виртуальный 10.8.0.1 через TUN, DoT-проба на 10.8.0.1:853 отклоняется сразу (резолвер переходит на UDP DNS), а не-DNS UDP-датаграммы (QUIC и др.) не отправляются как DNS-запросы; сервер отвечает NODATA на AAAA/SVCB/HTTPS-запросы, чтобы приложения шли по IPv4 и HTTP/2; восстановлен автоматический сброс карантина, когда все URL профиля в карантине — без 60-секундной паузы; Android: split-routing из сохранённого профиля, DNS через VPN, автообновление с GitHub и информативное уведомление с трафиком; при рестарте сервера клиенты (Android 1.1.11 и Windows 1.1.10) видят смену X-Server-Instance и сразу переподключают залипшие сессии, а сервер отвечает FIN на неизвестные сессии; Windows: закреплённая панель подключения, подписки, профили, тест соединения, DNS-over-HTTPS, правила маршрутизации, системный прокси и TUN-режим без sing-box.</p>
+    <p class="sub">Интернет соединение: нативный Rust-клиент <b>1.1.10 для Windows</b> и Android-приложение <b>1.1.12</b>. В Android 1.1.12 добавлен AI-чат в настройках: ИИ анализирует сеть и VPN прямо на устройстве, запускает диагностику, может менять настройки после подтверждения и готовит отчёты на сервер (русский по умолчанию) или в GitHub issues/ветку; ИИ-ключ приходит из подписки клиента, для тестовой сборки предусмотрен временный fallback. На Android DNS снова идёт на виртуальный 10.8.0.1 через TUN, DoT-проба на 10.8.0.1:853 отклоняется сразу (резолвер переходит на UDP DNS), а не-DNS UDP-датаграммы (QUIC и др.) не отправляются как DNS-запросы; сервер отвечает NODATA на AAAA/SVCB/HTTPS-запросы, чтобы приложения шли по IPv4 и HTTP/2; восстановлен автоматический сброс карантина, когда все URL профиля в карантине — без 60-секундной паузы; Android: split-routing из сохранённого профиля, DNS через VPN, автообновление с GitHub и информативное уведомление с трафиком; при рестарте сервера клиенты (Android 1.1.12 и Windows 1.1.10) видят смену X-Server-Instance и сразу переподключают залипшие сессии, а сервер отвечает FIN на неизвестные сессии; Windows: закреплённая панель подключения, подписки, профили, тест соединения, DNS-over-HTTPS, правила маршрутизации, системный прокси и TUN-режим без sing-box.</p>
     <div class="cta">
       <a class="btn btn-desktop" href="downloads/Short-Polling-VPN-1.1.10.exe" download>
         💻 Скачать Интернет для Windows · 1.1.10
       </a>
-      <a class="btn btn-primary" href="downloads/short-polling-vpn-1.1.11.apk" download>
-        ⬇ Скачать Интернет для Android · 1.1.11
+      <a class="btn btn-primary" href="downloads/short-polling-vpn-1.1.12.apk" download>
+        ⬇ Скачать Интернет для Android · 1.1.12
       </a>
       <a id="download-desktop" class="btn btn-ghost" href="https://github.com/victor-osipov-dev/short-polling-vpn/releases">
         Все версии на GitHub
       </a>
       <a class="btn btn-ghost" href="https://github.com/victor-osipov-dev/short-polling-vpn">Исходники на GitHub</a>
     </div>
-    <p class="meta">Windows 1.1.10 · Android 1.1.11 · контрольная сумма EXE и APK: <a href="downloads/SHA256SUMS.txt">SHA-256</a></p>
-    <p class="meta">Актуальная сборка: Windows 1.1.10 · Android 1.1.11 — с прямоугольника выше или из раздела «Релизы».</p>
+    <p class="meta">Windows 1.1.10 · Android 1.1.12 · контрольная сумма EXE и APK: <a href="downloads/SHA256SUMS.txt">SHA-256</a></p>
+    <p class="meta">Актуальная сборка: Windows 1.1.10 · Android 1.1.12 — с прямоугольника выше или из раздела «Релизы».</p>
   </header>
 
   <section>
@@ -100,13 +100,13 @@
     <div id="releases">
       <div class="release">
         <div>
-          <p class="r-title">Интернет 1.1.10 (Windows) · 1.1.11 (Android)
+          <p class="r-title">Интернет 1.1.10 (Windows) · 1.1.12 (Android)
             <span class="badge desktop">Windows latest</span><span class="badge">Android latest</span></p>
-          <p class="r-date">23 декабря 2026 г. · Android 1.1.11: DNS через виртуальный 10.8.0.1 и TUN, мгновенный отказ DoT на 10.8.0.1:853 с откатом на UDP DNS, QUIC/не-DNS UDP больше не уходит на сервер как DNS; сервер отдаёт NODATA на AAAA/SVCB/HTTPS (IPv4 + HTTP/2); сброс карантина всех URL и split-routing из сохранённого профиля; Windows 1.1.10: то же восстановление сессий после рестарта сервера, сброс карантина и закреплённая панель подключения</p>
+          <p class="r-date">23 декабря 2026 г. · Android 1.1.12: DNS через виртуальный 10.8.0.1 и TUN, мгновенный отказ DoT на 10.8.0.1:853 с откатом на UDP DNS, QUIC/не-DNS UDP больше не уходит на сервер как DNS; сервер отдаёт NODATA на AAAA/SVCB/HTTPS (IPv4 + HTTP/2); сброс карантина всех URL и split-routing из сохранённого профиля; Windows 1.1.10: то же восстановление сессий после рестарта сервера, сброс карантина и закреплённая панель подключения</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <a class="apk desktop" href="downloads/Short-Polling-VPN-1.1.10.exe" download>⬇ EXE <small>17.3 МБ</small></a>
-          <a class="apk" href="downloads/short-polling-vpn-1.1.11.apk" download>⬇ APK <small>30.8 МБ</small></a>
+          <a class="apk" href="downloads/short-polling-vpn-1.1.12.apk" download>⬇ APK <small>30.8 МБ</small></a>
         </div>
       </div>
       <div class="card">Предыдущие версии публикуются на <a href="https://github.com/victor-osipov-dev/short-polling-vpn/releases">странице релизов GitHub</a>. Файлы на этой странице — актуальные сборки с проверенными контрольными суммами.</div>

@@ -1567,11 +1567,14 @@ fun SettingsScreen(
                     text = { Text(tr("Connection", "Подключение"), fontSize = 12.sp, maxLines = 1) })
                 Tab(selected = selectedTab == 2, onClick = { onTabChange(2) },
                     text = { Text(tr("Logs", "Логи"), fontSize = 12.sp, maxLines = 1) })
+                Tab(selected = selectedTab == 3, onClick = { onTabChange(3) },
+                    text = { Text(tr("AI", "ИИ"), fontSize = 12.sp, maxLines = 1) })
             }
             when (selectedTab) {
                 0 -> ProfilesTab(configManager, installedApps)
                 1 -> SimpleConfigTab(configManager, urlStatus, isRunning, onResetUrlErrors)
                 2 -> LogTab(logs, autoScroll, { autoScroll = it })
+                3 -> AiChatTab(configManager, logs, urlStatus, isRunning)
             }
             Text(
                 "Internet v${appVersion(context)}",
