@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import os
 import re
 import socket
 import struct
@@ -540,6 +541,40 @@ class ServerSession:
             pass
 
 
+def _dns_question(query: bytes):
+    """Return (qtype, question_end) for a valid standard single-question DNS query."""
+    if len(query) < 12:
+        return None, None
+    try:
+        qd = struct.unpack_from("!H", query, 4)[0]
+        flags = struct.unpack_from("!H", query, 2)[0]
+    except struct.error:
+        return None, None
+    if qd != 1 or flags & 0x8000:  # single question, must be a query (QR=0)
+        return None, None
+    off = 12
+    while off < len(query):
+        ln = query[off]
+        if ln == 0:
+            off += 1
+            break
+        if ln & 0xC0:  # no compression pointers expected in a question
+            return None, None
+        off += 1 + ln
+        if off > len(query):
+            return None, None
+    if off + 4 > len(query):
+        return None, None
+    qtype, _qclass = struct.unpack_from("!HH", query, off)
+    return qtype, off + 4
+
+
+def _dns_nodata(query: bytes, qend: int) -> bytes:
+    """NOERROR/NODATA response preserving the question (used to drop AAAA/SVCB)."""
+    header = query[:2] + struct.pack("!HHHHH", 0x8180, 1, 0, 0, 0)
+    return header + query[12:qend]
+
+
 class SessionManager:
     def __init__(self, max_chunk_bytes: int, idle_timeout: int, dns_resolver: str = "8.8.8.8",
                  dns_port: int = 53, max_frames: int = 16):
@@ -558,6 +593,11 @@ class SessionManager:
         self._pending_opens: dict[bytes, set[bytes]] = {}
         self._pending_data: dict[bytes, dict[bytes, list[bytes]]] = {}
         self._dns_replies: dict[bytes, dict[bytes, bytes]] = {}  # client_id -> {sid: dns_response}
+        # Сессии, о которых сервер не знает (например, после рестарта/падения
+        # сервера): клиент продолжает слать DATA/FIN по старым sid. Отвечаем
+        # ему FIN, чтобы приложение закрыло зависший TCP-сокет и переподключилось,
+        # а не ждало ответа в чёрной дыре.
+        self._orphan_fins: dict[bytes, set[bytes]] = {}
         # Резолверы перебираются по порядку при таймауте/ошибке. 8.8.8.8 молча
         # дропает запросы с EDNS0-паддингом (шлёт happ DoU), 1.1.1.1 отвечает.
         self._dns_resolvers = [(host.strip(), int(port)) for host, port in
@@ -620,7 +660,8 @@ class SessionManager:
                                 buf.append(f.payload)
                                 logger.debug(f"[server] DATA: buffered {len(f.payload)} bytes for pending session {sid}")
                         else:
-                            logger.warning(f"[server] DATA: session {sid} not found or closed")
+                            logger.warning(f"[server] DATA: session {sid} not found or closed; sending FIN")
+                            self._orphan_fins.setdefault(client_id, set()).add(f.session_id)
             elif f.flags & FLAG_PAD:
                 logger.debug(f"[server] PAD: client {cid} ignored {len(f.payload)}B (sid {sid})")
             elif f.flags & FLAG_FIN:
@@ -634,6 +675,9 @@ class SessionManager:
                         if client_id in self._pending_opens and f.session_id in self._pending_opens[client_id]:
                             self._pending_data.setdefault(client_id, {}).setdefault(f.session_id, []).append(None)
                             logger.debug(f"[server] FIN: buffered for pending session {sid}")
+                        else:
+                            self._orphan_fins.setdefault(client_id, set()).add(f.session_id)
+                            logger.debug(f"[server] FIN: unknown session {sid}; echoing FIN")
 
     async def _open_remote(self, client_id: bytes, session_id: bytes, host: str, port: int,
                            egress: str = None):
@@ -726,6 +770,21 @@ class SessionManager:
 
     async def _resolve_dns(self, client_id: bytes, session_id: bytes, query: bytes):
         """Резолвит raw DNS-запрос через резолверы (с fallback) и кладёт ответ в outbox клиента."""
+        # Android не умеет корректно обрабатывать IPv6 через наш TUN (нет
+        # IPv6-маршрута/DoT к виртуальному DNS). Отвечаем NODATA на AAAA и
+        # HTTPS/SVCB-запросы, чтобы приложения сразу шли по IPv4 и не
+        # пытались использовать HTTP/3 (QUIC), который через UDP-релей не
+        # поддерживается. Невалидные пакеты (например, QUIC от старых
+        # клиентов) не отправляем в DNS-резолверы.
+        qtype, qend = _dns_question(query)
+        if qend is None:
+            logger.debug(f"[server] drop non-DNS FLAG_DNS payload from {client_id.hex()[:8]} ({len(query)}B)")
+            return
+        if qtype in (28, 64, 65):  # AAAA, SVCB, HTTPS
+            reply = _dns_nodata(query, qend)
+            async with self.lock:
+                self._dns_replies.setdefault(client_id, {})[session_id] = reply
+            return
         loop = asyncio.get_event_loop()
         last_error = None
         for host, port in self._dns_resolvers:
@@ -773,6 +832,10 @@ class SessionManager:
             dns_replies = self._dns_replies.pop(client_id, {})
             for sid, payload in dns_replies.items():
                 frames.append(Frame(sid, 0, FLAG_DNS, payload))
+            orphan_fins = self._orphan_fins.pop(client_id, None)
+            if orphan_fins:
+                for sid in orphan_fins:
+                    frames.append(Frame(sid, 0, FLAG_FIN, b""))
             sessions = self.clients.get(client_id, {})
             dead = []
             for sid, sess in sessions.items():
@@ -1053,6 +1116,9 @@ async def poll_handler(request: web.Request):
         resp = web.StreamResponse(status=200)
         resp.content_type = "application/octet-stream"
         resp.content_length = total
+        instance_id = app.get("instance_id", "")
+        if instance_id:
+            resp.headers["X-Server-Instance"] = instance_id
         if acks is not None:
             resp.headers["X-Proto"] = PROTO_RELIABLE
         await resp.prepare(request)
@@ -1071,7 +1137,12 @@ async def poll_handler(request: web.Request):
     resp_blob = encrypt(enc_key, resp_batch)
     # Content-Length ставится aiohttp автоматически по длине body — ответ всегда
     # имеет заранее известную длину, никакого chunked transfer encoding.
-    return web.Response(body=resp_blob, content_type="application/octet-stream")
+    headers = {}
+    instance_id = app.get("instance_id", "")
+    if instance_id:
+        headers["X-Server-Instance"] = instance_id
+    return web.Response(body=resp_blob, content_type="application/octet-stream",
+                        headers=headers)
 
 
 def build_app(cfg: dict) -> web.Application:
@@ -1085,6 +1156,7 @@ def build_app(cfg: dict) -> web.Application:
     client_max = max(max_chunk * 3, 16 * 1024 * 1024)
 
     app = web.Application(client_max_size=client_max)
+    app["instance_id"] = os.urandom(8).hex()
     app["egress_proxies"] = {
         str(k): str(v) for k, v in (server_cfg.get("egress_proxies") or {}).items()
         if k and v

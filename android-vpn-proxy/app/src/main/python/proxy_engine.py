@@ -277,6 +277,7 @@ class ClientTunnel:
         self._dns_task = None
         self._poll_count = 0
         self._health_inflight: set[str] = set()
+        self._server_instance = ""
         self.socks_bind_host = client_cfg.get("socks5", {}).get("bind_host", "127.0.0.1")
         self.tx_bytes = 0
         self.rx_bytes = 0
@@ -302,19 +303,39 @@ class ClientTunnel:
             return
         offset = 4
         if atyp == 0x01:
+            if offset + 4 > len(data):
+                return
+            host = socket.inet_ntoa(data[offset:offset + 4])
             offset += 4
         elif atyp == 0x03:
+            if offset >= len(data):
+                return
             hl = data[offset]
+            if offset + 1 + hl > len(data):
+                return
+            host = data[offset + 1:offset + 1 + hl].decode("ascii", "ignore")
             offset += 1 + hl
         elif atyp == 0x04:
+            if offset + 16 > len(data):
+                return
+            host = socket.inet_ntop(socket.AF_INET6, data[offset:offset + 16])
             offset += 16
         else:
             return
         if offset + 2 > len(data):
             return
+        dst_port = struct.unpack("!H", data[offset:offset + 2])[0]
         offset += 2
         payload = data[offset:]
         if len(payload) < 12:
+            return
+        # Через TUN идут не только DNS, но и QUIC/другой UDP (порт 443 и т.п.).
+        # Сервер умеет только DNS-релей (FLAG_DNS), поэтому не-DNS датаграммы
+        # не отправляем как DNS-запросы: иначе они впустую занимают очередь,
+        # создают таймауты на сервере и мешают резолву. Приложения откатятся
+        # на TCP/HTTP2; для DNS-запросов порт всегда 53.
+        if dst_port != 53:
+            logger.debug(f"[udp] drop non-DNS {host}:{dst_port} ({len(payload)}B)")
             return
         self.tx_bytes += len(payload)
         prefix = data[:offset]
@@ -787,6 +808,21 @@ class ClientTunnel:
                     await self._handle_base_failure(url_base, "unexpected content-type",
                                                     bool(frames_to_send))
                     return
+                instance_id = (resp.headers.get("X-Server-Instance") or "").strip()
+                if instance_id:
+                    if self._server_instance and instance_id != self._server_instance:
+                        # Сервер перезапустился: его таблица сессий пуста, старые
+                        # TCP-сессии приложений больше не обслуживаются. Закрываем
+                        # их локально, чтобы приложения сразу переподключились.
+                        self.log("server instance changed: closing stale sessions")
+                        async with self.lock:
+                            for sess in list(self.sessions.values()):
+                                try:
+                                    sess.writer.close()
+                                except Exception:
+                                    pass
+                            self.sessions.clear()
+                    self._server_instance = instance_id
                 self._mark_success(url_base)
                 # Сервер подтверждает надёжный режим заголовком X-Proto: 3.
                 reliable = resp.headers.get("X-Proto") == PROTO_VERSION

@@ -204,6 +204,7 @@ pub struct Tunnel {
     failures: Mutex<HashMap<String, u32>>,
     cooldowns: Mutex<HashMap<String, Instant>>,
     time_offsets: Mutex<HashMap<String, i64>>,
+    server_instance: Mutex<Option<String>>,
     last_activity: Mutex<Instant>,
     running: AtomicBool,
     wake: Arc<Notify>,
@@ -271,6 +272,7 @@ impl Tunnel {
             failures: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             time_offsets: Mutex::new(HashMap::new()),
+            server_instance: Mutex::new(None),
             last_activity: Mutex::new(Instant::now()),
             running: AtomicBool::new(false),
             wake: Arc::new(Notify::new()),
@@ -831,6 +833,27 @@ impl Tunnel {
         }
         if !content_type.contains("octet-stream") {
             anyhow::bail!("unexpected content-type {content_type:?} (mask response)");
+        }
+        if let Some(instance) = resp
+            .headers()
+            .get("X-Server-Instance")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let changed = {
+                let prev = self.server_instance.lock();
+                prev.as_deref().map_or(false, |old| old != instance.as_str())
+            };
+            if changed {
+                tracing::warn!("server instance changed; closing stale sessions");
+                let ids: Vec<[u8; SESSION_ID_LEN]> =
+                    self.sessions.lock().keys().copied().collect();
+                for sid in ids {
+                    self.close(&sid);
+                }
+            }
+            *self.server_instance.lock() = Some(instance);
         }
 
         let got_data = {

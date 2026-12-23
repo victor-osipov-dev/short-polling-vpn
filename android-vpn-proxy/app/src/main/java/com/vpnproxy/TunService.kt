@@ -24,11 +24,11 @@ class TunService : VpnService() {
         const val ACTION_START = "com.vpnproxy.TUN_START"
         const val ACTION_STOP = "com.vpnproxy.TUN_STOP"
         const val VPN_ADDR = "10.8.0.2"
-        // Публичный IP в качестве DNS внутри TUN: Android Private DNS
-        // (opportunistic DoT) тогда проверяет 1.1.1.1:853, а не виртуальный
-        // шлюз 10.0.0.x/10.8.0.1, который мы не обслуживаем по TCP. Сами
-        // запросы всё равно попадают в TUN и уходят на сервер (FLAG_DNS).
-        const val VPN_DNS = "1.1.1.1"
+        // Виртуальный DNS внутри TUN: обычные DNS-запросы идут через UDP/53
+        // в proxy_engine и дальше FLAG_DNS на сервер (там фильтруется AAAA).
+        // DoT-пробы Android на 10.8.0.1:853 proxy_engine отклоняет сразу,
+        // чтобы резолвер сразу откатывался на UDP DNS.
+        const val VPN_DNS = "10.8.0.1"
         const val VPN_MTU = 1500
     }
 
