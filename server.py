@@ -679,10 +679,22 @@ class SessionManager:
                             self._orphan_fins.setdefault(client_id, set()).add(f.session_id)
                             logger.debug(f"[server] FIN: unknown session {sid}; echoing FIN")
 
+    async def _queue_fin(self, client_id: bytes, session_id: bytes):
+        async with self.lock:
+            self._orphan_fins.setdefault(client_id, set()).add(session_id)
+
     async def _open_remote(self, client_id: bytes, session_id: bytes, host: str, port: int,
                            egress: str = None):
         logger.debug(f"[server] attempting to connect to {host}:{port}"
                      + (f" via {egress}" if egress else ""))
+        # Android Private DNS (DoT) на старых клиентах (1.1.10) пробует
+        # VPN-DNS 1.1.1.1:853. Не даём ей висеть в remote-connect: сразу
+        # закрываем сессию, чтобы резолвер мгновенно откатился на UDP DNS.
+        if port == 853 and host in ("1.1.1.1", "10.8.0.1", "8.8.8.8"):
+            logger.info(f"[server] reject DoT probe {host}:{port} for session {session_id.hex()[:8]}")
+            self._cleanup_pending(client_id, session_id)
+            await self._queue_fin(client_id, session_id)
+            return
         try:
             if egress:
                 connect = socks5_open(egress, host, port)
@@ -692,10 +704,12 @@ class SessionManager:
         except asyncio.TimeoutError:
             logger.error(f"[server] timeout connecting to {host}:{port}")
             self._cleanup_pending(client_id, session_id)
+            await self._queue_fin(client_id, session_id)
             return
         except Exception as e:
             logger.error(f"[server] connect to {host}:{port} failed: {e}")
             self._cleanup_pending(client_id, session_id)
+            await self._queue_fin(client_id, session_id)
             return
         sess = ServerSession(session_id, writer)
         sess.reader = reader
